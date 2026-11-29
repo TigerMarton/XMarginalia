@@ -118,7 +118,7 @@ class DaybookActivity final : public Activity {
     FList,
     FCount,
   };
-  enum TaskFieldId : uint8_t { TTitle, TNote, TList, TDue, TDone, TCount };
+  enum TaskFieldId : uint8_t { TTitle, TNote, TList, TDue, TDone, TDraw, TCount };
   struct Hit {
     int16_t x, y, w, h;
     Act act;
@@ -167,6 +167,7 @@ class DaybookActivity final : public Activity {
   bool pickYears_ = false;  // the picker is on its list of years
   int detailIndex_ = -1;
   bool confirmDelete_ = false;
+  bool pictureFresh_ = false;  // a new task's drawing made in this form, not saved yet
   daybook::Event draft_;
   int editIndex_ = -1;                       // -1 = a new event
   bool draftTodo_ = false;                   // the event form's "To-Do" tick: save it as a task
@@ -212,6 +213,8 @@ class DaybookActivity final : public Activity {
   // --- logic (DaybookTodo.cpp) ---
   bool routeTodo(Act act, int32_t value);  // true when it handled `act`
   void taskTap(int field, int zone);
+  void openPicture();  // the task's drawing; a no-op when the Drawing app is not built in
+  void dropPicture(bool whenFresh);
   void deleteList(int index);
   size_t openCount(uint32_t list) const;
   void clampList();

@@ -12,7 +12,8 @@ A calendar and to-do lists in one app, on the Apps shelf. Touch only.
   every N, until a day). A 31st that lands in a short month moves to the month's end.
 - **To-dos.** Up to fourteen lists; each to-do may have a due day, which also shows on the calendar. Open ones past
   their day are listed first as overdue. A ticked to-do keeps the day and time it was ticked. A tap on the list's name
-  on a to-do row goes to that list.
+  on a to-do row goes to that list. With the Drawing app built in, a to-do can carry a drawing (see
+  [drawing.md](drawing.md)).
 - **Find.** Words typed anywhere in an event's name, place or note, or in a to-do. Case and accents do not matter.
 - **Undo.** After a delete, a bar at the bottom brings the event, to-do or list back until something else is saved.
 
@@ -20,7 +21,7 @@ Limits: 400 events, 500 to-dos, 14 lists; dates 1970 to 2200 (the form will not 
 
 ## Where the data lives
 
-`/.crosspoint/daybook/` on the card: `events.txt`, `tasks.txt`, `lists.txt`, `settings.txt`. Plain text, one record
+`/.crosspoint/daybook/` on the card (an older `/.crosspoint/calendar/` is copied over once): `events.txt`, `tasks.txt`, `lists.txt`, `settings.txt`. Plain text, one record
 per line, tab separated, first line `V1`. A ticked to-do has its tick time as an extra last column; files from before
 that column still load. Every write goes to a `.tmp` file that is then renamed over the real one, so a
 power cut leaves the old file, never half of a new one. Bad lines are skipped, never fatal.
@@ -47,10 +48,7 @@ Settings > *Web page for phone or PC (plugin)* writes a CrossPoint web UI plugin
 Plugins page. It reads and writes the same four files, so the page and the device agree. The script is one string in
 `DaybookPlugin.cpp`, about 32 KB of flash.
 
-## Tested
+## Not verified
 
-Tested by hand on an Xteink X4 Pro (Nov 2026): month, week, list and day views; the month and year picker; adding,
-editing, deleting and undoing events and to-dos; repeats; lists (up to 14); Find; Settings and every toggle; data
-kept across reboots and edited on a PC; the web plugin (install, update, add and tick from the page); the agenda
-on the sleep screen (sizes, top or bottom, tomorrow, empty day); Back gestures; page swipes. Core rules also run
-on a PC in `host-tests/daybook/run.sh`.
+Not run on a device by whoever wrote this note: panel drawing, touch feel, and the sleep screen are checked on the host
+with a recording renderer, not on the e-ink panel.

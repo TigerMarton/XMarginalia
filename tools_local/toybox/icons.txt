@@ -473,3 +473,6 @@ tabletop      = dices
 # DAYBOOK: the calendar and the to-dos in one app. `calendar-check` is a month
 # page with a tick, which says both halves at 32px in one bit.
 daybook       = calendar-check
+
+# DRAWING: a pencil, the one silhouette nothing else on the shelf has.
+drawing       = pencil
