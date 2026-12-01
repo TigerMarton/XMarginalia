@@ -109,6 +109,9 @@ class DaybookActivity final : public Activity {
     DateClear,
     ExportIcs,
     ImportIcs,
+    ShareItem,
+    ShareAll,
+    ReceiveNearby,
   };
   enum class DateTarget : uint8_t { Start, End, Until, Due };
   enum Field : uint8_t {
@@ -235,6 +238,9 @@ class DaybookActivity final : public Activity {
   int taskLines(size_t index, const std::string& small) const;  // 1, or 2 when the title needs two lines
   void exportIcs();
   void importIcs();
+  void importText(const std::string& text);
+  void shareNearby(bool everything);
+  void receiveNearby();
 
   // --- drawing (DaybookActivity.cpp) ---
   void addHit(int x, int y, int w, int h, Act act, int32_t value = 0);

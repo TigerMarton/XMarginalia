@@ -26,6 +26,12 @@ A calendar and task lists in one app, on the Apps shelf. Touch only.
   here yet (same name and day is skipped, so importing twice changes nothing). A task's CATEGORIES line picks the list
   when it matches a list name. Limits: times in a file with a trailing Z use the device's current UTC offset; only
   simple repeats (RRULE with FREQ, INTERVAL, UNTIL) are kept; single changes to one repeat are skipped.
+- **Send and receive.** *Send* on an event or task preview sends that one item; Settings > *Send everything to a
+  nearby device* sends the lot. On the other device (also running Daybook), Settings > *Receive from a nearby
+  device*. It uses the firmware's nearby file transfer (the same one as for books, device to device, no WiFi
+  network), so the receiver is asked to accept the file. What arrives is added like an import: anything already
+  there is skipped. The calendar travels as `daybook-share.txt` in the card's top folder (the transfer only
+  carries some file types); Daybook deletes it after use.
 - **Find.** Words typed anywhere in an event's name, place or note, or in a task. Case and accents do not matter.
 - **Undo.** After a delete, a bar at the bottom brings the event, task or list back until something else is saved.
 

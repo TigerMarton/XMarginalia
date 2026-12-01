@@ -652,9 +652,10 @@ void DaybookActivity::drawTaskDetail() {
   const int bh = lhB + 26;
   const int by = sh - bh - kM;
   const int gap = 8;
-  const int bw = (sw - 2 * kM - gap) / 2;
+  const int bw = (sw - 2 * kM - 2 * gap) / 3;
   button(kM, by, bw, bh, "Edit", Act::EditTask, taskShown_);
-  button(kM + bw + gap, by, bw, bh, t.done ? "Reopen" : "Done", Act::ToggleTask, taskShown_, !t.done);
+  button(kM + bw + gap, by, bw, bh, "Send", Act::ShareItem, taskShown_);
+  button(kM + 2 * (bw + gap), by, bw, bh, t.done ? "Reopen" : "Done", Act::ToggleTask, taskShown_, !t.done);
   if (!message_.empty())
     textBox(kBoldSmall, 0, by - renderer.getLineHeight(kBoldSmall) - 14, sw, renderer.getLineHeight(kBoldSmall) + 8,
             message_, true);

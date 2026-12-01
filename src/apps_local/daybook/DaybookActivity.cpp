@@ -16,6 +16,7 @@
 
 #include "../../CrossPointSettings.h"
 #include "../../activities/ActivityResult.h"
+#include "../../activities/network/NearbyBookTransferActivity.h"
 #include "../../activities/util/KeyboardEntryActivity.h"
 #include "../../components/HeaderBackTapTarget.h"
 #include "../../components/UITheme.h"
@@ -39,6 +40,9 @@ constexpr const char* kListsPath = "/.crosspoint/daybook/lists.txt";
 constexpr const char* kIcsDir = "/daybook";
 constexpr const char* kIcsExport = "/daybook/daybook.ics";
 constexpr const char* kIcsImport = "/daybook/import.ics";
+// The nearby transfer only carries book and picture files, so a calendar goes as
+// a .txt (it is calendar text either way). It lands in the card's top folder.
+constexpr const char* kSharePath = "/daybook-share.txt";
 constexpr size_t kMaxIcsBytes = 192 * 1024;
 constexpr int kM = 12;  // side margin
 
@@ -621,6 +625,15 @@ void DaybookActivity::route(const Act act, const int32_t value) {
     case Act::ImportIcs:
       importIcs();
       break;
+    case Act::ShareItem:
+      shareNearby(false);
+      return;
+    case Act::ShareAll:
+      shareNearby(true);
+      return;
+    case Act::ReceiveNearby:
+      receiveNearby();
+      return;
     case Act::InstallPlugin:
       message_ = daybook::plugin::install();
       if (message_.empty()) message_ = "Installed. Open File Transfer, then Plugins in the web page.";
@@ -983,6 +996,11 @@ void DaybookActivity::importIcs() {
     message_ = "Put a file named import.ics in /daybook on the card";
     return;
   }
+  importText(text);
+}
+
+// Adds what a calendar text holds.
+void DaybookActivity::importText(const std::string& text) {
   // The device's offset from UTC, for times a file gives in UTC (a trailing Z).
   const std::time_t now = std::time(nullptr);
   std::tm asUtc{};
@@ -1041,6 +1059,78 @@ void DaybookActivity::importIcs() {
                       : std::string("Card write failed");
   if (dup > 0) message_ += "; " + std::to_string(dup) + " skipped";
   if (full > 0) message_ += "; " + std::to_string(full) + " did not fit";
+}
+
+// --- Send and receive between two devices --------------------------------------------
+
+// Writes the chosen item (or everything) as calendar text, then hands the file to
+// the firmware's nearby transfer, which finds the other device and sends it.
+void DaybookActivity::shareNearby(const bool everything) {
+  Storage.remove(kSharePath);
+  HalFile file;
+  if (!Storage.openFileForWrite(kTag, kSharePath, file)) {
+    message_ = "Card write failed";
+    changed();
+    return;
+  }
+  bool ok = true;
+  size_t n = 0;
+  const auto put = [&](const std::string& piece) { ok = ok && file.write(piece.data(), piece.size()) == piece.size(); };
+  put(cal::icsHeader());
+  if (everything) {
+    for (const cal::Event& ev : events_) put(cal::icsEvent(ev, today_));
+    for (const cal::Task& t : tasks_) put(cal::icsTask(t, lists_, today_));
+    n = events_.size() + tasks_.size();
+  } else if (view_ == View::Detail && detailIndex_ >= 0 && detailIndex_ < static_cast<int>(events_.size())) {
+    put(cal::icsEvent(events_[static_cast<size_t>(detailIndex_)], today_));
+    n = 1;
+  } else if (view_ == View::TaskDetail && taskShown_ >= 0 && taskShown_ < static_cast<int>(tasks_.size())) {
+    put(cal::icsTask(tasks_[static_cast<size_t>(taskShown_)], lists_, today_));
+    n = 1;
+  }
+  put(cal::icsFooter());
+  file.flush();
+  file.close();
+  if (!ok || n == 0) {
+    Storage.remove(kSharePath);
+    message_ = n == 0 ? "Nothing to send" : "Card write failed";
+    changed();
+    return;
+  }
+  auto sender = makeUniqueNoThrow<NearbyBookTransferActivity>(renderer, mappedInput,
+                                                              NearbyBookTransferActivity::Mode::Send, kSharePath);
+  if (!sender) {
+    Storage.remove(kSharePath);
+    message_ = "Not enough memory";
+    changed();
+    return;
+  }
+  startActivityForResult(std::move(sender), [this](const ActivityResult&) {
+    Storage.remove(kSharePath);  // the copy on this card was only for sending
+    changed();
+  });
+}
+
+// Opens the firmware's nearby receiver; when it closes, anything that arrived as
+// daybook-share.txt is added the same way an import is (nothing twice).
+void DaybookActivity::receiveNearby() {
+  Storage.remove(kSharePath);  // an old copy would make the new one arrive under another name
+  auto receiver =
+      makeUniqueNoThrow<NearbyBookTransferActivity>(renderer, mappedInput, NearbyBookTransferActivity::Mode::Receive);
+  if (!receiver) {
+    message_ = "Not enough memory";
+    changed();
+    return;
+  }
+  startActivityForResult(std::move(receiver), [this](const ActivityResult&) {
+    std::string text;
+    if (Storage.exists(kSharePath) && readText(kSharePath, kMaxIcsBytes, text) && !text.empty()) {
+      refreshToday();
+      importText(text);
+    }
+    Storage.remove(kSharePath);
+    changed();
+  });
 }
 
 // --- Drawing helpers
@@ -1693,9 +1783,9 @@ void DaybookActivity::drawDetail() {
       qy += lhQ;
     }
   } else {
-    const char* labels[2] = {"Edit", "Delete"};
-    const Act acts[2] = {Act::Edit, Act::Delete};
-    bottomBar(2, labels, acts);
+    const char* labels[3] = {"Edit", "Send", "Delete"};
+    const Act acts[3] = {Act::Edit, Act::ShareItem, Act::Delete};
+    bottomBar(3, labels, acts);
   }
 }
 
@@ -1910,6 +2000,8 @@ void DaybookActivity::drawSettings() {
        Act::InstallPlugin},
       {"Export calendar to the card (.ics)", "/daybook/daybook.ics", Act::ExportIcs},
       {"Import calendar from the card (.ics)", "/daybook/import.ics", Act::ImportIcs},
+      {"Send everything to a nearby device", "Both devices need Daybook", Act::ShareAll},
+      {"Receive from a nearby device", "Adds what is not here yet", Act::ReceiveNearby},
   };
   const int nRows = static_cast<int>(sizeof rows / sizeof rows[0]);
   // The note under the rows takes two row slots. Whatever does not fit goes on
