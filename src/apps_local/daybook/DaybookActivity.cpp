@@ -263,8 +263,6 @@ void DaybookActivity::back() {
       view_ = View::Todo;
       break;
     case View::TaskForm:
-      dropPicture(true);  // a cancelled new task takes its drawing with it
-      pictureFresh_ = false;
       confirmDelete_ = false;
       view_ = taskFrom_;
       break;

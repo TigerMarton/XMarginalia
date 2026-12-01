@@ -9,15 +9,6 @@
 #include "../ui/ToyboxFonts.h"
 #include "DaybookActivity.h"
 
-// The to-do picture row exists only when the Drawing app is in the build.
-#if __has_include("../drawing/DrawingEditor.h") && __has_include("../drawing/DrawingLink.h")
-#include <HalStorage.h>
-
-#include "../drawing/DrawingEditor.h"
-#include "../drawing/DrawingLink.h"
-#define DAYBOOK_DRAWING 1
-#endif
-
 namespace cal = daybook;
 
 namespace {
@@ -125,45 +116,6 @@ void DaybookActivity::taskTap(const int field, const int zone) {
   }
 }
 
-// --- The task's picture
-// ----------------------------------------------------------------------------------------
-
-// A new task has no id until Save, but the id it will get is known now: the
-// next free one, and the list cannot change while the form is open.
-#ifdef DAYBOOK_DRAWING
-static std::string pictureFile(const std::vector<cal::Task>& tasks, const cal::Task& draft, const bool isNew) {
-  return drawing::todoPath(isNew ? cal::nextTaskId(tasks) : draft.id);
-}
-#endif
-
-void DaybookActivity::openPicture() {
-#ifdef DAYBOOK_DRAWING
-  const std::string path = pictureFile(tasks_, taskDraft_, taskEdit_ < 0);
-  if (taskEdit_ < 0 && !pictureFresh_) {
-    Storage.remove(path.c_str());  // left by a task that was deleted: not this one's
-    pictureFresh_ = true;
-  }
-  auto editor = DrawingEditor::create(renderer, mappedInput, path);
-  if (!editor) {
-    message_ = "Not enough memory";
-    changed();
-    return;
-  }
-  startActivityForResult(std::move(editor), [this](const ActivityResult&) { changed(); });
-#endif
-}
-
-// A new task that is cancelled takes its picture with it (whenFresh), and a new
-// task that is saved without one must not inherit a stale file of the same id.
-void DaybookActivity::dropPicture(const bool whenFresh) {
-#ifdef DAYBOOK_DRAWING
-  if (taskEdit_ >= 0) return;
-  if (pictureFresh_ == whenFresh) Storage.remove(pictureFile(tasks_, taskDraft_, true).c_str());
-#else
-  (void)whenFresh;
-#endif
-}
-
 // --- Input
 // ----------------------------------------------------------------------------------------
 
@@ -216,7 +168,6 @@ bool DaybookActivity::routeTodo(const Act act, const int32_t value) {
       taskDraft_.list = lists_[curList_].id;
       taskDraft_.created = today_;
       taskEdit_ = -1;
-      pictureFresh_ = false;
       confirmDelete_ = false;
       view_ = View::TaskForm;
       break;
@@ -229,7 +180,6 @@ bool DaybookActivity::routeTodo(const Act act, const int32_t value) {
       taskDraft_.hasDue = true;
       taskDraft_.due = selected_;
       taskEdit_ = -1;
-      pictureFresh_ = false;
       confirmDelete_ = false;
       view_ = View::TaskForm;
       break;
@@ -238,7 +188,6 @@ bool DaybookActivity::routeTodo(const Act act, const int32_t value) {
       taskFrom_ = view_;
       taskDraft_ = tasks_[static_cast<size_t>(value)];
       taskEdit_ = value;
-      pictureFresh_ = false;
       confirmDelete_ = false;
       view_ = View::TaskForm;
       break;
@@ -262,10 +211,6 @@ bool DaybookActivity::routeTodo(const Act act, const int32_t value) {
                   [this](const std::string& text) { taskDraft_.note = text; });
         return true;
       }
-      if ((value >> 3) == TDraw) {
-        openPicture();
-        return true;
-      }
       taskTap(value >> 3, value & 7);
       break;
     case Act::Save:
@@ -282,10 +227,8 @@ bool DaybookActivity::routeTodo(const Act act, const int32_t value) {
             message_ = "To-Do list is full";
             break;
           }
-          dropPicture(false);  // no picture made here: clear any stale one
           taskDraft_.id = cal::nextTaskId(tasks_);
           tasks_.push_back(taskDraft_);
-          pictureFresh_ = false;
         }
         if (!saveTasks()) message_ = "Card write failed";
         if (taskFrom_ == View::Todo) curList_ = cal::listIndex(lists_, taskDraft_.list);  // show where it went
@@ -521,9 +464,6 @@ void DaybookActivity::drawTaskForm() {
 
   std::vector<int> rows{TTitle, TNote, TList, TDue};
   if (taskEdit_ >= 0) rows.push_back(TDone);
-#ifdef DAYBOOK_DRAWING
-  rows.push_back(TDraw);
-#endif
 
   int barY = 0;
   if (taskEdit_ >= 0) {
@@ -539,7 +479,7 @@ void DaybookActivity::drawTaskForm() {
   const int msgH = renderer.getLineHeight(kSmall) + 6;
   const int avail = barY - 6 - y - msgH - infoH;
   const int rowH = std::min(64, avail / static_cast<int>(rows.size()));
-  static constexpr const char* kLabel[TCount] = {"Task", "Note", "List", "Due", "Done", "Draw"};
+  static constexpr const char* kLabel[TCount] = {"Task", "Note", "List", "Due", "Done"};
   const int labelW = 84;
   const int rx = kM + labelW;
   const int rw = sw - kM - rx;
@@ -568,15 +508,6 @@ void DaybookActivity::drawTaskForm() {
         rowCycler(rx, ry, rw, h, Act::TaskField, base,
                   taskDraft_.done ? "Yes  " + shortDate(taskDraft_.doneOn != 0 ? taskDraft_.doneOn : today_) : "No");
         break;
-#ifdef DAYBOOK_DRAWING
-      case TDraw:
-        rowBox(
-            rx, ry, rw, h, Act::TaskField, base,
-            Storage.exists(pictureFile(tasks_, taskDraft_, taskEdit_ < 0).c_str()) && (taskEdit_ >= 0 || pictureFresh_)
-                ? "Edit drawing"
-                : "Add drawing");
-        break;
-#endif
       default:
         break;
     }
