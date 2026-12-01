@@ -19,7 +19,6 @@
 #include "connectfour/ConnectFourActivity.h"
 #include "connections/ConnectionsActivity.h"
 #include "daybook/DaybookActivity.h"
-#include "drawing/DrawingActivity.h"
 #include "dungeon/DungeonActivity.h"
 #include "forehead/ForeheadActivity.h"
 #include "go/GoActivity.h"
@@ -96,7 +95,6 @@ constexpr shelf::Item kApps[] = {
     // the screens are being chosen; a Notes mark comes with the real app.
     {"NOTES", &icon_murdle_face_clues_32, &NotesActivity::create},
     {"DAYBOOK", &icon_daybook_32, &DaybookActivity::create},
-    {"DRAWING", &icon_drawing_32, &DrawingActivity::create},
 };
 
 // The two rows Home grows, in reading order. Titles are Title Case because
