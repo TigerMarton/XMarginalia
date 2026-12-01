@@ -379,7 +379,13 @@ std::string serializeTasks(const std::vector<Task>& tasks) {
     out += t.done ? formatDate(t.doneOn) : std::string("-");
     out += '\t';
     putEscaped(out, t.note);
-    if (t.done && t.doneMin >= 0 && t.doneMin < 1440) out += '\t' + std::to_string(t.doneMin);
+    const bool hasMin = t.done && t.doneMin >= 0 && t.doneMin < 1440;
+    if (t.repeat != Repeat::None) {  // columns: done minute (or -), repeat, every
+      out += '\t' + (hasMin ? std::to_string(t.doneMin) : std::string("-"));
+      out += '\t' + std::to_string(static_cast<int>(t.repeat)) + '\t' + std::to_string(t.every);
+    } else if (hasMin) {
+      out += '\t' + std::to_string(t.doneMin);
+    }
     out += '\n';
   }
   return out;
@@ -405,9 +411,14 @@ size_t parseTasks(const std::string& text, std::vector<Task>& out) {
     t.hasDue = f[4] != "-" && parseDate(f[4], t.due);
     t.done = f[5] != "-" && parseDate(f[5], t.doneOn);
     t.note = clip(unescape(f[6]), kMaxTaskNote);
-    if (t.done && f.size() > 7 && !f[7].empty()) {
+    if (t.done && f.size() > 7 && !f[7].empty() && f[7] != "-") {
       const long m = std::strtol(f[7].c_str(), nullptr, 10);
       if (m >= 0 && m < 1440) t.doneMin = static_cast<int>(m);
+    }
+    if (f.size() > 9) {
+      const int rep = std::atoi(f[8].c_str());
+      t.repeat = rep >= 1 && rep <= 4 && t.hasDue ? static_cast<Repeat>(rep) : Repeat::None;
+      t.every = static_cast<uint16_t>(std::clamp(std::atoi(f[9].c_str()), 1, 99));
     }
     out.push_back(t);
   }
@@ -453,12 +464,66 @@ void repairLists(std::vector<TaskList>& lists, std::vector<Task>& tasks) {
   bool hasMain = false;
   for (const TaskList& l : lists) hasMain = hasMain || l.id == kMainList;
   if (!hasMain) lists.insert(lists.begin(), TaskList{kMainList, kMainListName});
+  for (TaskList& l : lists) {
+    if (l.id == kMainList && l.name == kOldMainListName) l.name = kMainListName;
+  }
   if (lists.size() > kMaxLists) lists.resize(kMaxLists);
   for (Task& t : tasks) {
     bool known = false;
     for (const TaskList& l : lists) known = known || l.id == t.list;
     if (!known) t.list = kMainList;
   }
+}
+
+Day nextDue(const Day due, const Repeat repeat, const int every, const Day today) {
+  const int n = std::max(every, 1);
+  Day next = due;
+  for (int i = 0; i < 4000; ++i) {
+    switch (repeat) {
+      case Repeat::Daily:
+        next += n;
+        break;
+      case Repeat::Weekly:
+        next += 7 * n;
+        break;
+      case Repeat::Monthly:
+        next = addMonths(next, n);
+        break;
+      case Repeat::Yearly:
+        next = addMonths(next, 12 * n);
+        break;
+      case Repeat::None:
+        return due;
+    }
+    if (next >= today || next >= clampDay(next + 1)) break;  // reached today, or the end of the calendar
+  }
+  return clampDay(next);
+}
+
+bool spawnNext(std::vector<Task>& tasks, const size_t index, const Day today) {
+  if (index >= tasks.size() || tasks.size() >= kMaxTasks) return false;
+  Task& done = tasks[index];
+  if (done.repeat == Repeat::None || !done.hasDue) return false;
+  Task next = done;
+  next.id = nextTaskId(tasks);
+  next.created = today;
+  next.done = false;
+  next.doneOn = 0;
+  next.doneMin = -1;
+  next.due = nextDue(done.due, done.repeat, done.every, today);
+  done.repeat = Repeat::None;
+  done.every = 1;
+  tasks.push_back(next);
+  return true;
+}
+
+bool completeTask(std::vector<Task>& tasks, const size_t index, const Day today, const int nowMin) {
+  if (index >= tasks.size()) return false;
+  Task& t = tasks[index];
+  t.done = true;
+  t.doneOn = today;
+  t.doneMin = nowMin;
+  return spawnNext(tasks, index, today);
 }
 
 uint32_t nextTaskId(const std::vector<Task>& tasks) {

@@ -116,7 +116,8 @@ constexpr size_t kMaxTaskNote = 240;
 constexpr size_t kMaxListName = 30;
 constexpr size_t kMaxTaskFileBytes = 160 * 1024;
 constexpr uint32_t kMainList = 1;  // the default list: can be renamed, never removed
-constexpr const char* kMainListName = "Main To-Do's";
+constexpr const char* kMainListName = "Main Tasks";
+constexpr const char* kOldMainListName = "Main To-Do's";  // renamed once, on load, if never renamed by hand
 
 struct Task {
   uint32_t id = 0;
@@ -128,7 +129,9 @@ struct Task {
   Day due = 0;
   bool done = false;
   Day doneOn = 0;
-  int doneMin = -1;  // minute of the day it was ticked, -1 when not known
+  int doneMin = -1;              // minute of the day it was ticked, -1 when not known
+  Repeat repeat = Repeat::None;  // needs a due day; ticking it leaves a fresh copy due next time
+  uint16_t every = 1;
 };
 
 struct TaskList {
@@ -148,6 +151,16 @@ size_t parseLists(const std::string& text, std::vector<TaskList>& out);
 // kMainListName if the file had none), names are not empty, and a task whose
 // list is gone moves to the default list.
 void repairLists(std::vector<TaskList>& lists, std::vector<Task>& tasks);
+
+// The due day after `due` for a repeating task, never before `today`.
+Day nextDue(Day due, Repeat repeat, int every, Day today);
+// A repeating task that was just ticked leaves a fresh, open copy due next time
+// and loses its own repeat (it is now one finished task). False when it does not
+// repeat, has no due day, or the list is full.
+bool spawnNext(std::vector<Task>& tasks, size_t index, Day today);
+// Ticks task `index` (day and minute) and spawns the next copy when it repeats.
+// True when a copy was added.
+bool completeTask(std::vector<Task>& tasks, size_t index, Day today, int nowMin);
 
 uint32_t nextTaskId(const std::vector<Task>& tasks);
 uint32_t nextListId(const std::vector<TaskList>& lists);

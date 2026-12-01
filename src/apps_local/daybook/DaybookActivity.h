@@ -52,7 +52,9 @@ class DaybookActivity final : public Activity {
     TaskForm,
     ListForm,
     Search,
-    Pick,  // month and year picker
+    Pick,        // month and year picker
+    TaskDetail,  // a task, read-only, with Edit and Done
+    DatePick,    // a month of days to choose from, for a date field
   };
   enum class Act : uint8_t {
     PrevMonth,
@@ -101,7 +103,14 @@ class DaybookActivity final : public Activity {
     PickMonth,
     PickYear,
     GoList,
+    ViewTask,
+    DateStep,  // month or year arrows in the date picker (value: -12, -1, 1, 12)
+    DateDay,
+    DateClear,
+    ExportIcs,
+    ImportIcs,
   };
+  enum class DateTarget : uint8_t { Start, End, Until, Due };
   enum Field : uint8_t {
     FTitle,
     FLocation,
@@ -118,7 +127,7 @@ class DaybookActivity final : public Activity {
     FList,
     FCount,
   };
-  enum TaskFieldId : uint8_t { TTitle, TNote, TList, TDue, TDone, TDraw, TCount };
+  enum TaskFieldId : uint8_t { TTitle, TNote, TList, TDue, TRepeat, TEvery, TDone, TCount };
   struct Hit {
     int16_t x, y, w, h;
     Act act;
@@ -167,13 +176,18 @@ class DaybookActivity final : public Activity {
   bool pickYears_ = false;  // the picker is on its list of years
   int detailIndex_ = -1;
   bool confirmDelete_ = false;
-  bool pictureFresh_ = false;  // a new task's drawing made in this form, not saved yet
   daybook::Event draft_;
   int editIndex_ = -1;                       // -1 = a new event
   bool draftTodo_ = false;                   // the event form's "To-Do" tick: save it as a task
   uint32_t draftList_ = daybook::kMainList;  // the list that task goes to
   daybook::Task taskDraft_;
-  int taskEdit_ = -1;  // -1 = a new task
+  int taskEdit_ = -1;   // -1 = a new task
+  int taskShown_ = -1;  // the task the preview screen shows
+  // The date picker: which field it fills, where it came from, the month on show.
+  DateTarget dpTarget_ = DateTarget::Start;
+  View dpFrom_ = View::Form;
+  int dpYear_ = 2026;
+  int dpMonth_ = 1;
   daybook::TaskList listDraft_;
   int listEdit_ = -1;   // -1 = a new list
   size_t curList_ = 0;  // index into lists_: the list the To-Do screen shows
@@ -213,11 +227,14 @@ class DaybookActivity final : public Activity {
   // --- logic (DaybookTodo.cpp) ---
   bool routeTodo(Act act, int32_t value);  // true when it handled `act`
   void taskTap(int field, int zone);
-  void openPicture();  // the task's drawing; a no-op when the Drawing app is not built in
-  void dropPicture(bool whenFresh);
   void deleteList(int index);
   size_t openCount(uint32_t list) const;
   void clampList();
+  void openDatePick(DateTarget target);
+  void applyDate(bool clear, daybook::Day day);
+  int taskLines(size_t index, const std::string& small) const;  // 1, or 2 when the title needs two lines
+  void exportIcs();
+  void importIcs();
 
   // --- drawing (DaybookActivity.cpp) ---
   void addHit(int x, int y, int w, int h, Act act, int32_t value = 0);
@@ -253,6 +270,7 @@ class DaybookActivity final : public Activity {
   void rowBox(int rx, int ry, int rw, int h, Act act, int base, const std::string& value);
   void rowCycler(int rx, int ry, int rw, int h, Act act, int base,
                  const std::string& value);  // < value >
+  void rowDate(int rx, int ry, int rw, int h, Act act, int base, const std::string& value, const std::string& sub);
   void rowStepper(int rx, int ry, int rw, int h, Act act, int base, const std::string& value, const std::string& sub,
                   bool centerHit);  // << < value > >>
   std::string whenLabel(const daybook::Event& ev, const daybook::Occurrence& o, daybook::Day day) const;
@@ -265,7 +283,7 @@ class DaybookActivity final : public Activity {
   // the right, or above the title when `twoLine`. Tapping the box ticks it;
   // tapping the rest opens the task.
   void taskRow(int y, int h, size_t index, bool inverted, bool twoLine, const std::string& small,
-               const std::string& corner = "");
+               const std::string& corner = "", int lines = 1);
   std::string shortDate(daybook::Day day) const;
   std::string doneLabel(const daybook::Task& task) const;  // "done 27 Nov 14:05"
   int nowMinute() const;
@@ -274,4 +292,6 @@ class DaybookActivity final : public Activity {
   void drawLists();
   void drawTaskForm();
   void drawListForm();
+  void drawTaskDetail();
+  void drawDatePick();
 };

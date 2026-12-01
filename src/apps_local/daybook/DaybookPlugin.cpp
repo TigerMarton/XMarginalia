@@ -18,7 +18,7 @@ constexpr const char* kVersion = "1.1.1";  // bump when the script changes: Sett
 const char kReadme[] =
     "Daybook\n"
     "\n"
-    "Your calendar and to-dos in the web page. It reads and "
+    "Your calendar and tasks in the web page. It reads and "
     "writes the same files as the Daybook app, so\n"
     "both always show the same things.\n"
     "\n"
@@ -122,11 +122,13 @@ CrossPoint.registerPlugin(async (container, api) => {
       t.done = t.doneOn != null;
       t.note = cut(unesc(f[7]), LIM.note);
       t.doneMin = t.done && /^\d{1,4}$/.test(f[8] || '') && +f[8] < 1440 ? +f[8] : null;
+      t.rep = t.due != null && +f[9] >= 1 && +f[9] <= 4 ? +f[9] : 0;  // repeat kept as the app wrote it
+      t.every = t.rep ? Math.min(99, Math.max(1, +f[10] || 1)) : 1;
       out.push(t);
     }
     return out;
   };
-  const putTasks = (v) => 'V1\n' + v.map((t) => ['T', t.id, t.list, esc(t.title), iso(t.created), t.due != null ? iso(t.due) : '-', t.done ? iso(t.doneOn) : '-', esc(t.note)].concat(t.done && t.doneMin != null ? [t.doneMin] : []).join('\t') + '\n').join('');
+  const putTasks = (v) => 'V1\n' + v.map((t) => ['T', t.id, t.list, esc(t.title), iso(t.created), t.due != null ? iso(t.due) : '-', t.done ? iso(t.doneOn) : '-', esc(t.note)].concat(t.rep ? [t.done && t.doneMin != null ? t.doneMin : '-', t.rep, t.every] : (t.done && t.doneMin != null ? [t.doneMin] : [])).join('\t') + '\n').join('');
   const parseLists = (text) => {
     const out = [];
     for (const line of text.split('\n')) {
@@ -140,7 +142,7 @@ CrossPoint.registerPlugin(async (container, api) => {
   };
   const putLists = (v) => 'V1\n' + v.map((l) => 'L\t' + l.id + '\t' + esc(l.name) + '\n').join('');
   const repair = (d) => {
-    if (!d.lists.some((l) => l.id === MAIN)) d.lists.unshift({ id: MAIN, name: "Main To-Do's" });
+    if (!d.lists.some((l) => l.id === MAIN)) d.lists.unshift({ id: MAIN, name: "Main Tasks" });
     if (d.lists.length > LIM.lists) d.lists.length = LIM.lists;
     for (const t of d.tasks) if (!d.lists.some((l) => l.id === t.list)) t.list = MAIN;
   };
@@ -232,9 +234,9 @@ CrossPoint.registerPlugin(async (container, api) => {
       const t = { title: cap(clip(v.title, LIM.title).trim()), note: clip(v.note, LIM.note), list: d.lists.some((l) => l.id === v.list) ? v.list : MAIN, due: v.due != null ? v.due : null };
       if (!t.title) throw new Error('Give it a title');
       const at = v.id ? d.tasks.findIndex((x) => x.id === v.id) : -1;
-      if (at >= 0) { const o = d.tasks[at]; Object.assign(t, { id: o.id, created: o.created, done: o.done, doneOn: o.doneOn, doneMin: o.doneMin }); d.tasks[at] = t; } else {
-        if (d.tasks.length >= LIM.tasks) throw new Error('The to-do list is full');
-        Object.assign(t, { id: nextId(d.tasks), created: today, done: false, doneOn: null, doneMin: null }); d.tasks.push(t);
+      if (at >= 0) { const o = d.tasks[at]; Object.assign(t, { id: o.id, created: o.created, done: o.done, doneOn: o.doneOn, doneMin: o.doneMin, rep: t.due != null ? o.rep : 0, every: o.every }); d.tasks[at] = t; } else {
+        if (d.tasks.length >= LIM.tasks) throw new Error('The task list is full');
+        Object.assign(t, { id: nextId(d.tasks), created: today, done: false, doneOn: null, doneMin: null, rep: 0, every: 1 }); d.tasks.push(t);
       }
       await wr(FILES.t, putTasks(d.tasks));
     }),
@@ -415,7 +417,7 @@ CrossPoint.registerPlugin(async (container, api) => {
     const tasks = d.tasks.filter((t) => t.list === S.cur);
     const done = tasks.filter((t) => t.done).length;
     tasks.sort((a, b) => (a.done - b.done) || (a.done ? (b.doneOn || 0) - (a.doneOn || 0) : (a.due == null) - (b.due == null) || (a.due || 0) - (b.due || 0)));
-    const quick = h('input', { type: 'text', maxlength: 60, placeholder: 'Add a to-do and press Enter', onkeydown: (e) => { if (e.key === 'Enter' && quick.value.trim()) { const v = quick.value; quick.value = ''; run(ops.taskSave({ title: v, list: S.cur, note: '', due: null })); } } });
+    const quick = h('input', { type: 'text', maxlength: 60, placeholder: 'Add a task and press Enter', onkeydown: (e) => { if (e.key === 'Enter' && quick.value.trim()) { const v = quick.value; quick.value = ''; run(ops.taskSave({ title: v, list: S.cur, note: '', due: null })); } } });
     const more = () => { const v = quick.value; quick.value = ''; taskDialog(null, null, v); };
     app.append(
       h('div', { class: 'tabs' }, d.lists.map((l) => h('button', { class: l.id === S.cur ? 'on' : '', onclick: () => { S.cur = l.id; draw(); } }, l.name + ' (' + open(l.id) + ')')),
@@ -423,11 +425,11 @@ CrossPoint.registerPlugin(async (container, api) => {
       h('div', { class: 'card' },
         h('div', { class: 'bar' }, h('div', { class: 'grow day-h' }, listName(S.cur)),
           h('button', { onclick: () => { const n = prompt('Rename list', listName(S.cur)); if (n) run(ops.listRename(S.cur, n)); } }, 'Rename'),
-          S.cur !== MAIN && h('button', { class: 'bad', onclick: () => { if (confirm('Delete this list and its to-dos?')) { const id = S.cur; S.cur = MAIN; run(ops.listDelete(id)); } } }, 'Delete')),
+          S.cur !== MAIN && h('button', { class: 'bad', onclick: () => { if (confirm('Delete this list and its tasks?')) { const id = S.cur; S.cur = MAIN; run(ops.listDelete(id)); } } }, 'Delete')),
         tasks.length > 0 && h('div', { class: 'sub' }, done + ' of ' + tasks.length + ' done'),
         tasks.length > 0 && h('div', { class: 'prog' }, h('i', { style: 'width:' + Math.round((100 * done) / tasks.length) + '%' })),
         h('div', { class: 'quick' }, quick, h('button', { class: 'pri', onclick: more }, 'More\u2026')),
-        tasks.map((t) => taskRow(t, false)), !tasks.length && h('div', { class: 'sub' }, 'No to-dos yet.')));
+        tasks.map((t) => taskRow(t, false)), !tasks.length && h('div', { class: 'sub' }, 'No tasks yet.')));
   };
 
   const draw = () => {
@@ -436,7 +438,7 @@ CrossPoint.registerPlugin(async (container, api) => {
     ({ m: drawMonth, l: drawList, t: drawTodo })[S.view]();
     seg.querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.v === S.view));
   };
-  const seg = h('div', { class: 'seg' }, [['m', 'Month'], ['l', 'List'], ['t', 'To-do']].map(([v, n]) => h('button', { 'data-v': v, onclick: () => { S.view = v; draw(); } }, n)));
+  const seg = h('div', { class: 'seg' }, [['m', 'Month'], ['l', 'List'], ['t', 'Task']].map(([v, n]) => h('button', { 'data-v': v, onclick: () => { S.view = v; draw(); } }, n)));
   root.append(h('div', { class: 'top' }, h('h2', {}, 'Daybook'), h('div', { class: 'grow' }), seg, h('button', { title: 'Reload from the card', onclick: () => run(Promise.resolve()) }, '\u27f3')), app);
 
   // ---- editors ----
@@ -481,13 +483,13 @@ CrossPoint.registerPlugin(async (container, api) => {
     const list = h('select', {}, S.d.lists.map((l) => h('option', { value: l.id, selected: t ? t.list === l.id : l.id === S.cur }, l.name)));
     const due = dateField('Due', t ? t.due : day);
     const note = h('input', { type: 'text', maxlength: 240, value: t ? t.note : '' });
-    const body = h('div', {}, field('To-do', title), field('List', list), due.node, field('Note', note));
+    const body = h('div', {}, field('Task', title), field('List', list), due.node, field('Note', note));
     const save = h('button', { class: 'pri', onclick: () => {
       if (!title.value.trim()) return toast('Give it a title', true);
       d.close(); run(ops.taskSave({ id: t ? t.id : 0, title: title.value, list: +list.value, note: note.value, due: parseDay(due.inp.value) }), 'Saved');
     } }, 'Save');
-    const d = dlg(t ? 'Edit to-do' : 'New to-do', body, [save, h('button', { onclick: () => d.close() }, 'Cancel'), h('span', { class: 'grow' }),
-      t && h('button', { class: 'bad', onclick: () => { if (confirm('Delete this to-do?')) { d.close(); run(ops.taskDelete(t.id), 'Deleted'); } } }, 'Delete')]);
+    const d = dlg(t ? 'Edit task' : 'New task', body, [save, h('button', { onclick: () => d.close() }, 'Cancel'), h('span', { class: 'grow' }),
+      t && h('button', { class: 'bad', onclick: () => { if (confirm('Delete this task?')) { d.close(); run(ops.taskDelete(t.id), 'Deleted'); } } }, 'Delete')]);
     title.focus();
   };
 
@@ -498,7 +500,7 @@ CrossPoint.registerPlugin(async (container, api) => {
 std::string manifestText() {
   return std::string("{\n  \"name\": \"") + kName +
          "\",\n  \"title\": \"Daybook\",\n  \"description\": \"Calendar and "
-         "to-dos, the same ones as on the "
+         "tasks, the same ones as on the "
          "device.\",\n  \"version\": \"" +
          kVersion + "\",\n  \"mount\": \"settings\"\n}\n";
 }

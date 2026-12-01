@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "../../src/apps_local/daybook/DaybookCore.h"
+#include "../../src/apps_local/daybook/DaybookIcs.h"
 
 using namespace daybook;
 
@@ -334,7 +335,7 @@ int main() {
     CHECK(parseLists("", ls) == 0);
     std::vector<Task> orphans{mk(1, 5, "lost", false, 0)};
     repairLists(ls, orphans);
-    CHECK(ls.size() == 1 && ls[0].id == kMainList && ls[0].name == "Main To-Do's");
+    CHECK(ls.size() == 1 && ls[0].id == kMainList && ls[0].name == kMainListName);
     CHECK(orphans[0].list == kMainList);  // moved to the default list
     ls[0].name = "Home";                  // the default list can be renamed...
     ls.push_back(TaskList{nextListId(ls), "Work"});
@@ -672,6 +673,166 @@ int main() {
     std::vector<Event> back;
     parse(serialize({e}), back);
     CHECK(back.size() == 1);  // an event at the clamp is read back, not dropped
+  }
+
+  // --- repeating tasks ---
+  {
+    Task t;
+    t.id = 1;
+    t.title = "Bins";
+    t.created = D(2026, 11, 1);
+    t.hasDue = true;
+    t.due = D(2026, 11, 26);
+    t.repeat = Repeat::Weekly;
+    t.every = 1;
+    std::vector<Task> v{t};
+    // On time: the next copy is a week on, open, fresh; the ticked one is plain.
+    CHECK(completeTask(v, 0, D(2026, 11, 26), 500));
+    CHECK(v.size() == 2 && v[0].done && v[0].repeat == Repeat::None && v[0].doneMin == 500);
+    CHECK(!v[1].done && v[1].due == D(2026, 12, 3) && v[1].repeat == Repeat::Weekly && v[1].id == 2);
+    CHECK(v[1].created == D(2026, 11, 26) && v[1].doneMin == -1 && v[1].title == "Bins");
+    // Ticked late: it does not come back already overdue.
+    CHECK(nextDue(D(2026, 11, 1), Repeat::Daily, 1, D(2026, 11, 20)) == D(2026, 11, 20));
+    CHECK(nextDue(D(2026, 11, 1), Repeat::Weekly, 1, D(2026, 11, 20)) == D(2026, 11, 22));
+    CHECK(nextDue(D(2026, 11, 26), Repeat::Daily, 1, D(2026, 11, 26)) == D(2026, 11, 27));  // at least one step
+    CHECK(nextDue(D(2026, 1, 31), Repeat::Monthly, 1, D(2026, 1, 31)) == D(2026, 2, 28));
+    CHECK(nextDue(D(2026, 11, 26), Repeat::Yearly, 2, D(2026, 11, 26)) == D(2028, 11, 26));
+    CHECK(nextDue(D(2026, 11, 26), Repeat::Daily, 3, D(2026, 11, 26)) == D(2026, 11, 29));
+    // A plain task, or one with no due day, leaves nothing behind.
+    std::vector<Task> plain{t};
+    plain[0].repeat = Repeat::None;
+    CHECK(!completeTask(plain, 0, D(2026, 11, 26), 1) && plain.size() == 1 && plain[0].done);
+    std::vector<Task> undated{t};
+    undated[0].hasDue = false;
+    CHECK(!completeTask(undated, 0, D(2026, 11, 26), 1) && undated.size() == 1);
+    // A full list still lets the task be ticked.
+    std::vector<Task> full(kMaxTasks, t);
+    for (size_t i = 0; i < full.size(); ++i) full[i].id = static_cast<uint32_t>(i + 1);
+    CHECK(!completeTask(full, 0, D(2026, 11, 26), 1) && full.size() == kMaxTasks && full[0].done);
+    // File round trip: repeat, with and without a done minute; old lines still load.
+    std::vector<Task> rt = v;
+    rt.push_back(t);
+    rt.back().id = 9;
+    rt.back().every = 3;
+    rt.back().repeat = Repeat::Monthly;
+    std::vector<Task> back;
+    parseTasks(serializeTasks(rt), back);
+    CHECK(back.size() == 3 && back[0].done && back[0].doneMin == 500 && back[0].repeat == Repeat::None);
+    CHECK(back[1].repeat == Repeat::Weekly && back[1].every == 1 && !back[1].done && back[1].doneMin == -1);
+    CHECK(back[2].repeat == Repeat::Monthly && back[2].every == 3 && back[2].id == 9);
+    std::vector<Task> old;
+    CHECK(parseTasks("V1\nT\t1\t1\tX\t2026-11-01\t2026-11-05\t2026-11-04\tn\t300\n", old) == 1 &&
+          old[0].doneMin == 300 && old[0].repeat == Repeat::None);
+    // A repeat on a line with no due day is dropped, and "-" is not minute 0.
+    std::vector<Task> odd;
+    parseTasks("V1\nT\t1\t1\tX\t2026-11-01\t-\t2026-11-04\tn\t-\t2\t1\n", odd);
+    CHECK(odd.size() == 1 && odd[0].repeat == Repeat::None && odd[0].doneMin == -1);
+    // The old default list name is renamed once; a name the user chose is kept.
+    std::vector<TaskList> oldName{TaskList{kMainList, "Main To-Do's"}};
+    std::vector<Task> none;
+    repairLists(oldName, none);
+    CHECK(oldName[0].name == kMainListName);
+  }
+  // --- ics ---
+  {
+    std::vector<Event> evs;
+    Event a;
+    a.id = 1;
+    a.title = "Dentist, 2nd; floor";
+    a.location = "Main st";
+    a.note = "Line one\nline two";
+    a.start = a.end = D(2026, 12, 3);
+    a.allDay = false;
+    a.startMin = 9 * 60 + 30;
+    a.endMin = 10 * 60;
+    evs.push_back(a);
+    Event b;
+    b.id = 2;
+    b.title = "Trip";
+    b.start = D(2026, 12, 24);
+    b.end = D(2026, 12, 26);
+    evs.push_back(b);
+    Event c;
+    c.id = 3;
+    c.title = "Standup";
+    c.start = c.end = D(2026, 12, 1);
+    c.repeat = Repeat::Weekly;
+    c.every = 2;
+    c.hasUntil = true;
+    c.until = D(2027, 3, 1);
+    c.allDay = false;
+    c.startMin = 600;  // no end time
+    evs.push_back(c);
+    std::vector<TaskList> ls{TaskList{1, "Main Tasks"}, TaskList{2, "Home"}};
+    Task t;
+    t.id = 1;
+    t.list = 2;
+    t.title = "Bins";
+    t.created = D(2026, 11, 1);
+    t.hasDue = true;
+    t.due = D(2026, 12, 4);
+    t.repeat = Repeat::Weekly;
+    Task d2;
+    d2.id = 2;
+    d2.title = "Old";
+    d2.created = D(2026, 10, 1);
+    d2.done = true;
+    d2.doneOn = D(2026, 10, 2);
+    d2.doneMin = 725;
+    std::string text = exportIcs(evs, {t, d2}, ls, D(2026, 11, 29));
+    CHECK(text.find("BEGIN:VCALENDAR\r\n") == 0 && text.find("END:VCALENDAR\r\n") != std::string::npos);
+    CHECK(text.find("DTSTART;VALUE=DATE:20261224\r\nDTEND;VALUE=DATE:20261227\r\n") !=
+          std::string::npos);  // end is exclusive
+    CHECK(text.find("SUMMARY:Dentist\\, 2nd\\; floor") != std::string::npos);
+    CHECK(text.find("DTSTART:20261203T093000") != std::string::npos &&
+          text.find("DTEND:20261203T100000") != std::string::npos);
+    CHECK(text.find("RRULE:FREQ=WEEKLY;INTERVAL=2;UNTIL=20270301") != std::string::npos);
+    CHECK(text.find("CATEGORIES:Home") != std::string::npos &&
+          text.find("COMPLETED:20261002T120500") != std::string::npos);
+    for (size_t i = 0, line = 0; i < text.size(); ++i) {  // every line folded to 75 bytes
+      if (text[i] == '\n')
+        line = 0;
+      else
+        CHECK(++line <= 76);
+    }
+    // Round trip: nothing lost that the format holds.
+    IcsImport r = parseIcs(text, 0, D(2026, 11, 29));
+    CHECK(r.events.size() == 3 && r.tasks.size() == 2 && r.skipped == 0);
+    CHECK(r.events[0].title == a.title && r.events[0].location == "Main st" && r.events[0].note == a.note);
+    CHECK(!r.events[0].allDay && r.events[0].startMin == 570 && r.events[0].endMin == 600);
+    CHECK(r.events[1].allDay && r.events[1].start == D(2026, 12, 24) && r.events[1].end == D(2026, 12, 26));
+    CHECK(r.events[2].repeat == Repeat::Weekly && r.events[2].every == 2 && r.events[2].until == D(2027, 3, 1) &&
+          r.events[2].endMin == 0);
+    CHECK(r.tasks[0].title == "Bins" && r.tasks[0].due == D(2026, 12, 4) && r.tasks[0].repeat == Repeat::Weekly &&
+          r.categories[0] == "Home" && r.tasks[0].created == D(2026, 11, 1));
+    CHECK(r.tasks[1].done && r.tasks[1].doneOn == D(2026, 10, 2) && r.tasks[1].doneMin == 725 &&
+          r.categories[1] == "Main Tasks");
+    // Someone else's file: UTC times, folded lines, an alarm, a date-time DTEND on a date start, COUNT, an exception.
+    const std::string other =
+        "BEGIN:VCALENDAR\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:1\r\nSUMMARY:Team \r\n sync\r\n"
+        "DTSTART:20261203T233000Z\r\nDTEND:20261204T003000Z\r\nDESCRIPTION:real note\r\n"
+        "BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:alarm text\r\nEND:VALARM\r\nEND:VEVENT\r\n"
+        "BEGIN:VEVENT\r\nSUMMARY:Daily\r\nDTSTART;VALUE=DATE:20261201\r\nRRULE:FREQ=DAILY;COUNT=5\r\nEND:VEVENT\r\n"
+        "BEGIN:VEVENT\r\nSUMMARY:Moved\r\nDTSTART:20261205T100000\r\nRECURRENCE-ID:20261205T100000\r\nEND:VEVENT\r\n"
+        "BEGIN:VEVENT\r\nSUMMARY:No date\r\nEND:VEVENT\r\n"
+        "BEGIN:VTODO\r\nSUMMARY:Call\r\nDUE:20261210T090000Z\r\nCATEGORIES:Work,Phone\r\nEND:VTODO\r\n"
+        "BEGIN:VTODO\r\nSUMMARY:Done one\r\nSTATUS:COMPLETED\r\nEND:VTODO\r\n"
+        "BEGIN:VTODO\r\nDESCRIPTION:no title\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+    IcsImport o = parseIcs(other, 120, D(2026, 11, 29));  // UTC+2
+    CHECK(o.events.size() == 2 && o.tasks.size() == 2 && o.skipped == 3);
+    CHECK(o.events[0].title == "Team sync" && o.events[0].note == "real note");
+    CHECK(o.events[0].start == D(2026, 12, 4) && o.events[0].startMin == 90 && o.events[0].end == D(2026, 12, 4) &&
+          o.events[0].endMin == 150);  // 23:30Z + 2h is 01:30 the next day
+    CHECK(o.events[1].repeat == Repeat::Daily && o.events[1].until == D(2026, 12, 5));
+    CHECK(o.tasks[0].due == D(2026, 12, 10) && o.categories[0] == "Work" && !o.tasks[0].done);
+    CHECK(o.tasks[1].done && o.tasks[1].doneOn == D(2026, 11, 29));
+    CHECK(parseIcs("", 0, 0).events.empty() && parseIcs("garbage\nBEGIN:VEVENT", 0, 0).skipped == 0);
+    // Long titles are cut at a letter, never mid-byte.
+    std::string longTitle = "BEGIN:VEVENT\nSUMMARY:";
+    for (int i = 0; i < 80; ++i) longTitle += "\xc3\xa9";
+    longTitle += "\nDTSTART;VALUE=DATE:20261201\nEND:VEVENT\n";
+    IcsImport lt = parseIcs(longTitle, 0, 0);
+    CHECK(lt.events.size() == 1 && lt.events[0].title.size() <= kMaxTitle && lt.events[0].title.size() % 2 == 0);
   }
 
   std::printf("%d checks, %d failed\n", g_checks, g_fail);

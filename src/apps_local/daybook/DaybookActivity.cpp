@@ -7,6 +7,7 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,6 +23,7 @@
 #include "../Shelf.h"
 #include "../ui/ToyboxFonts.h"
 #include "DaybookDraw.h"
+#include "DaybookIcs.h"
 #include "DaybookPlugin.h"
 
 namespace cal = daybook;
@@ -34,6 +36,10 @@ constexpr const char* kEventsPath = "/.crosspoint/daybook/events.txt";
 constexpr const char* kSettingsPath = "/.crosspoint/daybook/settings.txt";
 constexpr const char* kTasksPath = "/.crosspoint/daybook/tasks.txt";
 constexpr const char* kListsPath = "/.crosspoint/daybook/lists.txt";
+constexpr const char* kIcsDir = "/daybook";
+constexpr const char* kIcsExport = "/daybook/daybook.ics";
+constexpr const char* kIcsImport = "/daybook/import.ics";
+constexpr size_t kMaxIcsBytes = 192 * 1024;
 constexpr int kM = 12;  // side margin
 
 constexpr const char* kDow[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
@@ -266,6 +272,12 @@ void DaybookActivity::back() {
       confirmDelete_ = false;
       view_ = taskFrom_;
       break;
+    case View::TaskDetail:
+      view_ = taskFrom_;
+      break;
+    case View::DatePick:
+      view_ = dpFrom_;
+      break;
     case View::ListForm:
       confirmDelete_ = false;
       view_ = View::Lists;
@@ -280,6 +292,24 @@ void DaybookActivity::loop() {
     return;
   }
   if (!hitsReady_.load()) return;
+
+  // The side buttons: previous / next. A month or a week on the home grid, a
+  // month in the date picker, a page everywhere that pages.
+  const bool keyNext = mappedInput.wasReleased(MappedInputManager::Button::PageForward) ||
+                       mappedInput.wasReleased(MappedInputManager::Button::Down) ||
+                       mappedInput.wasReleased(MappedInputManager::Button::Right);
+  const bool keyPrev = mappedInput.wasReleased(MappedInputManager::Button::PageBack) ||
+                       mappedInput.wasReleased(MappedInputManager::Button::Up) ||
+                       mappedInput.wasReleased(MappedInputManager::Button::Left);
+  if (keyNext || keyPrev) {
+    const int dir = keyNext ? 1 : -1;
+    if (view_ == View::Month || view_ == View::Week) return route(keyNext ? Act::NextMonth : Act::PrevMonth, 0);
+    if (view_ == View::DatePick) return route(Act::DateStep, dir);
+    if (view_ == View::Day || view_ == View::List || view_ == View::Todo || view_ == View::Search ||
+        view_ == View::Settings || view_ == View::Lists || (view_ == View::Pick && pickYears_)) {
+      return route(keyNext ? Act::PageNext : Act::PagePrev, 0);
+    }
+  }
 
   // Only up/down swipes page. A sideways swipe from the left edge is the Back
   // gesture, so it is not used here: months and lists change with the on-screen
@@ -327,7 +357,7 @@ const DaybookActivity::Hit* DaybookActivity::hitAt(const int x, const int y) con
 }
 
 bool DaybookActivity::isRowAct(const Act act) {
-  return act == Act::PickDay || act == Act::OpenDay || act == Act::OpenEvent || act == Act::EditTask ||
+  return act == Act::PickDay || act == Act::OpenDay || act == Act::OpenEvent || act == Act::ViewTask ||
          act == Act::ToggleTask || act == Act::GoList;
 }
 
@@ -573,6 +603,24 @@ void DaybookActivity::route(const Act act, const int32_t value) {
       agendaBottom_ = !agendaBottom_;
       saveSettings();
       break;
+    case Act::DateStep: {  // month (1, -1) or year (12, -12) in the date picker
+      const int m = std::clamp(dpYear_ * 12 + (dpMonth_ - 1) + static_cast<int>(value), 1970 * 12, 2200 * 12 + 11);
+      dpYear_ = m / 12;
+      dpMonth_ = m % 12 + 1;
+      break;
+    }
+    case Act::DateDay:
+      applyDate(false, value);
+      break;
+    case Act::DateClear:
+      applyDate(true, 0);
+      break;
+    case Act::ExportIcs:
+      exportIcs();
+      break;
+    case Act::ImportIcs:
+      importIcs();
+      break;
     case Act::InstallPlugin:
       message_ = daybook::plugin::install();
       if (message_.empty()) message_ = "Installed. Open File Transfer, then Plugins in the web page.";
@@ -587,6 +635,7 @@ void DaybookActivity::route(const Act act, const int32_t value) {
     case Act::NewTask:
     case Act::NewDayTask:
     case Act::EditTask:
+    case Act::ViewTask:
     case Act::ToggleTask:
     case Act::TaskField:
     case Act::GoList:
@@ -662,7 +711,7 @@ void DaybookActivity::restoreTrash() {
       break;
     case Trash::Kind::Task:
       if (tasks_.size() >= cal::kMaxTasks) {
-        message_ = "To-Do list is full";
+        message_ = "Task list is full";
         return;
       }
       tasks_.insert(tasks_.begin() + std::min<size_t>(static_cast<size_t>(trash_.at), tasks_.size()), trash_.task);
@@ -687,7 +736,7 @@ cal::Day DaybookActivity::weekStart() const { return selected_ - ((cal::weekday(
 
 bool DaybookActivity::saveDraftAsTask() {
   if (tasks_.size() >= cal::kMaxTasks) {
-    message_ = "To-Do list is full";
+    message_ = "Task list is full";
     return false;
   }
   cal::Task t;
@@ -715,22 +764,12 @@ void DaybookActivity::formTap(const int field, const int zone) {
     case FAllDay:
       draft_.allDay = !draft_.allDay;
       break;
-    case FStartDate: {
-      const cal::Day span = draft_.end - draft_.start;
-      cal::Day next = draft_.start;
-      if (big) next = addMonths(draft_.start, big);
-      if (small) next = draft_.start + small;
-      draft_.start = next;
-      draft_.end = next + span;  // moving the start carries the end with it
+    case FStartDate:  // the dates open a month to pick from
+      openDatePick(DateTarget::Start);
       break;
-    }
-    case FEndDate: {
-      cal::Day next = draft_.end;
-      if (big) next = addMonths(draft_.end, big);
-      if (small) next = draft_.end + small;
-      draft_.end = std::max(next, draft_.start);
+    case FEndDate:
+      openDatePick(DateTarget::End);
       break;
-    }
     case FStartTime: {
       const int delta = big * 60 + small * 15;
       const int span = draft_.endMin - draft_.startMin;
@@ -767,23 +806,9 @@ void DaybookActivity::formTap(const int field, const int zone) {
       draft_.every = static_cast<uint16_t>(std::clamp(static_cast<int>(draft_.every) + delta, 1, 99));
       break;
     }
-    case FUntil: {
-      if (!draft_.hasUntil) {
-        if (big > 0 || small > 0) {
-          draft_.hasUntil = true;
-          draft_.until = std::max(draft_.end, draft_.start);
-          if (big > 0)
-            draft_.until = addMonths(draft_.until, 1);
-          else
-            draft_.until += 1;
-        }
-        break;
-      }
-      if (big) draft_.until = addMonths(draft_.until, big);
-      if (small) draft_.until += small;
-      if (draft_.until < draft_.start) draft_.hasUntil = false;  // stepped back past the start: no end
+    case FUntil:
+      openDatePick(DateTarget::Until);
       break;
-    }
     default:
       break;
   }
@@ -792,6 +817,230 @@ void DaybookActivity::formTap(const int field, const int zone) {
   draft_.start = cal::clampDay(draft_.start);
   draft_.end = std::max(cal::clampDay(draft_.end), draft_.start);
   if (draft_.hasUntil) draft_.until = cal::clampDay(draft_.until);
+}
+
+// --- The date picker -------------------------------------------------------------------
+
+void DaybookActivity::openDatePick(const DateTarget target) {
+  dpTarget_ = target;
+  dpFrom_ = view_;
+  cal::Day cur = today_;
+  switch (target) {
+    case DateTarget::Start:
+      cur = draft_.start;
+      break;
+    case DateTarget::End:
+      cur = draft_.end;
+      break;
+    case DateTarget::Until:
+      cur = draft_.hasUntil ? draft_.until : std::max(draft_.end, draft_.start);
+      break;
+    case DateTarget::Due:
+      cur = taskDraft_.hasDue ? taskDraft_.due : today_;
+      break;
+  }
+  const cal::Date d = cal::civilFromDays(cur);
+  dpYear_ = d.y;
+  dpMonth_ = d.m;
+  view_ = View::DatePick;
+}
+
+void DaybookActivity::applyDate(const bool clear, const cal::Day picked) {
+  const cal::Day day = cal::clampDay(picked);
+  switch (dpTarget_) {
+    case DateTarget::Start: {
+      const cal::Day span = draft_.end - draft_.start;
+      draft_.start = day;
+      draft_.end = cal::clampDay(day + span);  // moving the start carries the end with it
+      draft_.end = std::max(draft_.end, draft_.start);
+      break;
+    }
+    case DateTarget::End:
+      draft_.end = std::max(day, draft_.start);
+      break;
+    case DateTarget::Until:
+      draft_.hasUntil = !clear;
+      if (!clear) draft_.until = std::max(day, draft_.start);
+      break;
+    case DateTarget::Due:
+      taskDraft_.hasDue = !clear;
+      if (clear) {
+        taskDraft_.repeat = cal::Repeat::None;  // a repeat needs a due day
+      } else {
+        taskDraft_.due = day;
+      }
+      break;
+  }
+  view_ = dpFrom_;
+}
+
+// A month of days; a tap picks one and goes back. "<<" ">>" step a year, "<" ">"
+// a month. Fields that may be empty (Until, Due) get a button to clear them.
+void DaybookActivity::drawDatePick() {
+  const int sw = renderer.getScreenWidth();
+  static constexpr const char* kTitle[] = {"From", "To", "Until", "Due"};
+  int y = drawHeader(std::string("Pick: ") + kTitle[static_cast<int>(dpTarget_)], "");
+
+  const int nav = renderer.getLineHeight(kBold) + 16;
+  const int bw = 56;
+  button(kM, y, bw, nav, "<<", Act::DateStep, -12);
+  button(kM + bw + 6, y, bw, nav, "<", Act::DateStep, -1);
+  button(sw - kM - bw, y, bw, nav, ">>", Act::DateStep, 12);
+  button(sw - kM - 2 * bw - 6, y, bw, nav, ">", Act::DateStep, 1);
+  textBox(kBold, kM + 2 * bw + 12, y, sw - 2 * kM - 4 * bw - 24, nav,
+          std::string(kMonthName[dpMonth_ - 1]) + " " + std::to_string(dpYear_), true);
+  y += nav + 8;
+
+  const int cw = (sw - 2 * kM) / 7;
+  const int lhS = renderer.getLineHeight(kSmall);
+  for (int i = 0; i < 7; ++i) textBox(kSmall, kM + i * cw, y, cw, lhS + 4, kDow[(firstDay_ + i) % 7], true);
+  y += lhS + 8;
+
+  bool clearable = false;
+  bool has = true;
+  cal::Day cur = today_;
+  switch (dpTarget_) {
+    case DateTarget::Start:
+      cur = draft_.start;
+      break;
+    case DateTarget::End:
+      cur = draft_.end;
+      break;
+    case DateTarget::Until:
+      clearable = true;
+      has = draft_.hasUntil;
+      cur = draft_.until;
+      break;
+    case DateTarget::Due:
+      clearable = true;
+      has = taskDraft_.hasDue;
+      cur = taskDraft_.due;
+      break;
+  }
+  const char* labels[3] = {"Cancel", "Today", dpTarget_ == DateTarget::Until ? "Never" : "None"};
+  const Act acts[3] = {Act::Cancel, Act::DateDay, Act::DateClear};
+  const int count = clearable ? 3 : 2;
+  const int barY = bottomBar(count, labels, acts);
+  // bottomBar gives every button value 0; "Today" needs its day.
+  for (Hit& h : hits_) {
+    if (h.act == Act::DateDay && h.y == barY) h.value = today_;
+  }
+
+  const int ch = std::min(72, (barY - 10 - y) / 6);
+  const cal::Day first = cal::daysFromCivil(dpYear_, dpMonth_, 1);
+  const int offset = (cal::weekday(first) + 7 - firstDay_) % 7;
+  const int n = cal::daysInMonth(dpYear_, dpMonth_);
+  for (int d = 1; d <= n; ++d) {
+    const int cell = offset + d - 1;
+    const int x = kM + (cell % 7) * cw;
+    const int cy = y + (cell / 7) * ch;
+    const cal::Day day = first + d - 1;
+    const bool sel = has && day == cur;
+    if (sel) {
+      rfill(x + 2, cy + 2, cw - 4, ch - 4, true, 8);
+    } else if (clockKnown_ && day == today_) {
+      rbox(x + 2, cy + 2, cw - 4, ch - 4, 2, 8);
+    }
+    textBox(kBody, x, cy, cw, ch, std::to_string(d), true, !sel);
+    addHit(x, cy, cw, ch, Act::DateDay, day);
+  }
+}
+
+// --- Calendar files (.ics) -------------------------------------------------------------
+
+// Writes the whole calendar as one file, a piece at a time so the text never
+// sits in memory whole.
+void DaybookActivity::exportIcs() {
+  Storage.ensureDirectoryExists(kIcsDir);
+  const std::string tmp = std::string(kIcsExport) + ".tmp";
+  HalFile file;
+  if (!Storage.openFileForWrite(kTag, tmp.c_str(), file)) {
+    message_ = "Card write failed";
+    return;
+  }
+  bool ok = true;
+  const auto put = [&](const std::string& piece) { ok = ok && file.write(piece.data(), piece.size()) == piece.size(); };
+  put(cal::icsHeader());
+  for (const cal::Event& ev : events_) put(cal::icsEvent(ev, today_));
+  for (const cal::Task& t : tasks_) put(cal::icsTask(t, lists_, today_));
+  put(cal::icsFooter());
+  file.flush();
+  file.close();
+  if (ok && Storage.replaceFile(tmp.c_str(), kIcsExport)) {
+    message_ = "Saved " + std::to_string(events_.size()) + " events, " + std::to_string(tasks_.size()) + " tasks to " +
+               kIcsExport;
+  } else {
+    Storage.remove(tmp.c_str());
+    message_ = "Card write failed";
+  }
+}
+
+// Adds what is in /daybook/import.ics. Anything already here (same name and day)
+// is left alone, so importing twice changes nothing.
+void DaybookActivity::importIcs() {
+  std::string text;
+  if (!Storage.exists(kIcsImport) || !readText(kIcsImport, kMaxIcsBytes, text) || text.empty()) {
+    message_ = "Put a file named import.ics in /daybook on the card";
+    return;
+  }
+  // The device's offset from UTC, for times a file gives in UTC (a trailing Z).
+  const std::time_t now = std::time(nullptr);
+  std::tm asUtc{};
+  gmtime_r(&now, &asUtc);
+  asUtc.tm_isdst = -1;
+  const int offsetMin = static_cast<int>(std::difftime(now, std::mktime(&asUtc)) / 60);
+  refreshToday();
+  const cal::IcsImport in = cal::parseIcs(text, offsetMin, today_);
+
+  size_t addedE = 0, addedT = 0, dup = in.skipped, full = 0;
+  for (const cal::Event& e : in.events) {
+    bool same = false;
+    for (const cal::Event& o : events_) {
+      same = same || (o.title == e.title && o.start == e.start && o.end == e.end && o.allDay == e.allDay &&
+                      (e.allDay || o.startMin == e.startMin));
+    }
+    if (same) {
+      ++dup;
+    } else if (events_.size() >= cal::kMaxEvents) {
+      ++full;
+    } else {
+      cal::Event add = e;
+      add.id = cal::nextId(events_);
+      events_.push_back(add);
+      ++addedE;
+    }
+  }
+  const auto lower = [](std::string v) {
+    for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return v;
+  };
+  for (size_t i = 0; i < in.tasks.size(); ++i) {
+    const cal::Task& t = in.tasks[i];
+    bool same = false;
+    for (const cal::Task& o : tasks_) {
+      same = same || (o.title == t.title && o.hasDue == t.hasDue && (!t.hasDue || o.due == t.due));
+    }
+    if (same) {
+      ++dup;
+    } else if (tasks_.size() >= cal::kMaxTasks) {
+      ++full;
+    } else {
+      cal::Task add = t;
+      add.id = cal::nextTaskId(tasks_);
+      add.list = cal::kMainList;
+      for (const cal::TaskList& l : lists_) {  // the list it named, when there is one
+        if (!in.categories[i].empty() && lower(l.name) == lower(in.categories[i])) add.list = l.id;
+      }
+      tasks_.push_back(add);
+      ++addedT;
+    }
+  }
+  const bool a = addedE == 0 || saveEvents();
+  const bool b = addedT == 0 || saveTasks();
+  message_ = (a && b) ? "Added " + std::to_string(addedE) + " events, " + std::to_string(addedT) + " tasks"
+                      : std::string("Card write failed");
+  if (dup > 0) message_ += "; " + std::to_string(dup) + " skipped";
+  if (full > 0) message_ += "; " + std::to_string(full) + " did not fit";
 }
 
 // --- Drawing helpers
@@ -878,7 +1127,7 @@ int DaybookActivity::bottomBar(const int count, const char* const* labels, const
   return y;
 }
 
-// Two rows of small buttons: [Today] [M|W] [List view], then [To-Do's] [Find]
+// Two rows of small buttons: [Today] [M|W] [List view], then [Tasks] [Find]
 // [Settings]. The side buttons are equal; the middle ones are smaller. M, W and
 // List view are filled while that view is the one on screen.
 int DaybookActivity::homeBar() {
@@ -897,7 +1146,7 @@ int DaybookActivity::homeBar() {
   button(midX, y1, half, bh, "M", Act::SetGrid, 0, view_ == View::Month, kBoldSmall);
   button(midX + midW - half, y1, half, bh, "W", Act::SetGrid, 1, view_ == View::Week, kBoldSmall);
   button(rightX, y1, sideW, bh, "List view", Act::ToggleList, 0, listMode_, kBoldSmall);
-  button(kM, y2, sideW, bh, "To-Do's", Act::OpenTodo, 0, false, kBoldSmall);
+  button(kM, y2, sideW, bh, "Tasks", Act::OpenTodo, 0, false, kBoldSmall);
   button(midX, y2, midW, bh, "Find", Act::OpenSearch, 0, false, kBoldSmall);
   button(rightX, y2, sideW, bh, "Settings", Act::Settings, 0, false, kBoldSmall);
   return y1;
@@ -1127,7 +1376,7 @@ void DaybookActivity::drawWeek() {
         const cal::Task& t = tasks_[ti];
         drawCheck(kM + 4, y + 4, rowH - 8, t.done, true);
         textBox(kBoldSmall, kM + lw, y, sw - 2 * kM - lw, rowH, t.title, false);
-        addHit(kM, y, sw - 2 * kM, rowH, Act::EditTask, static_cast<int32_t>(ti));
+        addHit(kM, y, sw - 2 * kM, rowH, Act::ViewTask, static_cast<int32_t>(ti));
         addHit(kM, y, 40, rowH, Act::ToggleTask,
                static_cast<int32_t>(ti));  // the tick box ticks it
       }
@@ -1370,7 +1619,7 @@ void DaybookActivity::drawDay() {
     const int ry = y + i * rowH;
     if (idx >= occ.size()) {  // a to-do due this day
       const cal::Task& t = tasks_[due[idx - occ.size()]];
-      taskRow(ry, rowH - 6, due[idx - occ.size()], false, true, t.done ? doneLabel(t) : "To-do", listName(t.list));
+      taskRow(ry, rowH - 6, due[idx - occ.size()], false, true, t.done ? doneLabel(t) : "Task", listName(t.list));
       continue;
     }
     const cal::Event& ev = events_[occ[idx].event];
@@ -1383,7 +1632,7 @@ void DaybookActivity::drawDay() {
     addHit(kM, ry, sw - 2 * kM, rowH - 6, Act::OpenEvent, static_cast<int32_t>(occ[idx].event));
   }
 
-  const char* labels[2] = {"+ Event", "+ To-Do"};
+  const char* labels[2] = {"+ Event", "+ Task"};
   const Act acts[2] = {Act::AddEvent, Act::NewDayTask};
   const int barY = bottomBar(2, labels, acts);
   if (pages_ > 1) drawPager(barY - 6 - pagerH, pagerH);
@@ -1470,6 +1719,21 @@ void DaybookActivity::rowCycler(const int rx, const int ry, const int rw, const 
   textBox(kBody, rx + 2 * bw + 8, ry, rw - 4 * bw - 16, h, value, true);
 }
 
+// A date: the day and its weekday, in a box. A tap opens the month to pick from.
+void DaybookActivity::rowDate(const int rx, const int ry, const int rw, const int h, const Act act, const int base,
+                              const std::string& value, const std::string& sub) {
+  rbox(rx, ry, rw, h, 2, 8);
+  const int lhS = renderer.getLineHeight(kSmall);
+  if (!sub.empty() && h >= renderer.getLineHeight(kBody) + lhS + 4) {
+    const int top = (h - renderer.getLineHeight(kBody) - lhS) / 2;
+    textBox(kBody, rx, ry + top - 2, rw, renderer.getLineHeight(kBody) + 2, value, true);
+    textBox(kSmall, rx, ry + top + renderer.getLineHeight(kBody), rw, lhS + 2, sub, true);
+  } else {
+    textBox(kBody, rx, ry, rw, h, value, true);
+  }
+  addHit(rx, ry, rw, h, act, base);
+}
+
 void DaybookActivity::rowStepper(const int rx, const int ry, const int rw, const int h, const Act act, const int base,
                                  const std::string& value, const std::string& sub, const bool centerHit) {
   const int bw = 46;
@@ -1493,7 +1757,7 @@ void DaybookActivity::rowStepper(const int rx, const int ry, const int rw, const
 void DaybookActivity::drawForm() {
   const int sw = renderer.getScreenWidth();
   const bool asTask = draftTodo_ && editIndex_ < 0;
-  int y = drawHeader(asTask ? "New to-do" : (editIndex_ >= 0 ? "Edit event" : "New event"), "");
+  int y = drawHeader(asTask ? "New task" : (editIndex_ >= 0 ? "Edit event" : "New event"), "");
 
   std::vector<Field> rows;
   if (asTask) {  // a to-do needs a name, a note, a due day and a list: nothing
@@ -1522,8 +1786,8 @@ void DaybookActivity::drawForm() {
   const int msgH = renderer.getLineHeight(kSmall) + 6;
   const int avail = barY - 6 - y - msgH;
   const int rowH = std::min(64, avail / static_cast<int>(rows.size()));
-  static constexpr const char* kLabel[FCount] = {"Name", "Place",  "Note",  "All day", "From",  "To",  "Start",
-                                                 "End",  "Repeat", "Every", "Until",   "To-Do", "List"};
+  static constexpr const char* kLabel[FCount] = {"Name", "Place",  "Note",  "All day", "From", "To",  "Start",
+                                                 "End",  "Repeat", "Every", "Until",   "Task", "List"};
   const int labelW = 84;
   const int rx = kM + labelW;
   const int rw = sw - kM - rx;
@@ -1600,7 +1864,12 @@ void DaybookActivity::drawForm() {
         drawCheck(rx + rw / 2 - tw / 2 - bs - 12, ry + (h - bs) / 2, bs, draftTodo_, true);
         break;
       }
-      default:  // dates, times, every, until
+      case FStartDate:  // a date opens a month to pick from
+      case FEndDate:
+      case FUntil:
+        rowDate(rx, ry, rw, h, Act::Form, base, value, sub);
+        break;
+      default:  // times, every
         rowStepper(rx, ry, rw, h, Act::Form, base, value, sub, false);
         break;
     }
@@ -1639,6 +1908,8 @@ void DaybookActivity::drawSettings() {
            ? "Install"
            : (pluginState_ == daybook::plugin::State::Outdated ? "Update" : "Installed"),
        Act::InstallPlugin},
+      {"Export calendar to the card (.ics)", "/daybook/daybook.ics", Act::ExportIcs},
+      {"Import calendar from the card (.ics)", "/daybook/import.ics", Act::ImportIcs},
   };
   const int nRows = static_cast<int>(sizeof rows / sizeof rows[0]);
   // The note under the rows takes two row slots. Whatever does not fit goes on
@@ -1762,7 +2033,7 @@ void DaybookActivity::drawSearch() {
   page_ = std::clamp(page_, 0, pages_ - 1);
 
   if (key.empty()) {
-    textBox(kSmall, 0, y + 20, sw, evH, "Type a word to find events and to-dos", true);
+    textBox(kSmall, 0, y + 20, sw, evH, "Type a word to find events and tasks", true);
   } else if (found.empty()) {
     textBox(kBody, 0, y + 20, sw, evH, "No matches", true);
   }
@@ -1873,6 +2144,12 @@ void DaybookActivity::render(RenderLock&&) {
       break;
     case View::Pick:
       drawPicker();
+      break;
+    case View::TaskDetail:
+      drawTaskDetail();
+      break;
+    case View::DatePick:
+      drawDatePick();
       break;
   }
   drawUndo();

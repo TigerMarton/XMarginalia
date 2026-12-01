@@ -93,19 +93,19 @@ void DaybookActivity::taskTap(const int field, const int zone) {
       taskDraft_.list = lists_[static_cast<size_t>((at + (zone == 2 ? n - 1 : 1)) % n)].id;
       break;
     }
-    case TDue:
-      if (zone == 0) {  // the middle: clear the date, or start one today
-        taskDraft_.hasDue = !taskDraft_.hasDue;
-        if (taskDraft_.hasDue) taskDraft_.due = today_;
-      } else if (!taskDraft_.hasDue) {  // an arrow on "None" starts from today
-        taskDraft_.hasDue = true;
-        taskDraft_.due = today_;
-      } else if (big) {
-        taskDraft_.due = cal::clampDay(addMonths(taskDraft_.due, big));
-      } else {
-        taskDraft_.due = cal::clampDay(taskDraft_.due + small);
-      }
+    case TDue:  // a month to pick the day from (it can also clear it)
+      openDatePick(DateTarget::Due);
       break;
+    case TRepeat: {
+      const int next = (static_cast<int>(taskDraft_.repeat) + (zone == 2 ? 4 : 1)) % 5;  // "<" steps back
+      taskDraft_.repeat = static_cast<cal::Repeat>(next);
+      break;
+    }
+    case TEvery: {
+      const int delta = (big + small) * (big ? 5 : 1);
+      taskDraft_.every = static_cast<uint16_t>(std::clamp(static_cast<int>(taskDraft_.every) + delta, 1, 99));
+      break;
+    }
     case TDone:
       taskDraft_.done = !taskDraft_.done;
       taskDraft_.doneOn = taskDraft_.done ? today_ : 0;
@@ -171,7 +171,7 @@ bool DaybookActivity::routeTodo(const Act act, const int32_t value) {
       confirmDelete_ = false;
       view_ = View::TaskForm;
       break;
-    case Act::NewDayTask:  // "+ To-Do" on a day: due that day
+    case Act::NewDayTask:  // "+ Task" on a day: due that day
       clampList();
       taskFrom_ = view_;
       taskDraft_ = cal::Task{};
@@ -183,9 +183,15 @@ bool DaybookActivity::routeTodo(const Act act, const int32_t value) {
       confirmDelete_ = false;
       view_ = View::TaskForm;
       break;
-    case Act::EditTask:
+    case Act::ViewTask:  // a row: read the task first
       if (!taskOk) break;
       taskFrom_ = view_;
+      taskShown_ = value;
+      view_ = View::TaskDetail;
+      break;
+    case Act::EditTask:
+      if (!taskOk) break;
+      if (view_ != View::TaskDetail) taskFrom_ = view_;  // Back and Save return to the list, not the preview
       taskDraft_ = tasks_[static_cast<size_t>(value)];
       taskEdit_ = value;
       confirmDelete_ = false;
@@ -193,11 +199,19 @@ bool DaybookActivity::routeTodo(const Act act, const int32_t value) {
       break;
     case Act::ToggleTask:
       if (taskOk) {
-        cal::Task& t = tasks_[static_cast<size_t>(value)];
-        t.done = !t.done;
-        t.doneOn = t.done ? today_ : 0;
-        t.doneMin = t.done ? nowMinute() : -1;
-        if (!saveTasks()) message_ = "Card write failed";
+        const size_t at = static_cast<size_t>(value);
+        if (!tasks_[at].done) {
+          if (cal::completeTask(tasks_, at, today_, nowMinute())) {  // a repeating one leaves the next copy
+            message_ = "Next one due " + shortDate(tasks_.back().due);
+          }
+        } else {
+          cal::Task& t = tasks_[at];
+          t.done = false;
+          t.doneOn = 0;
+          t.doneMin = -1;
+        }
+        const bool ok = saveTasks();
+        if (!ok) message_ = "Card write failed";
       }
       break;
     case Act::TaskField:
@@ -220,11 +234,19 @@ bool DaybookActivity::routeTodo(const Act act, const int32_t value) {
           break;
         }
         taskDraft_.doneOn = taskDraft_.done ? (taskDraft_.doneOn != 0 ? taskDraft_.doneOn : today_) : 0;
+        if (!taskDraft_.hasDue || taskDraft_.repeat == cal::Repeat::None) {  // a repeat needs a due day
+          taskDraft_.repeat = cal::Repeat::None;
+          taskDraft_.every = 1;
+        }
         if (taskEdit_ >= 0 && taskEdit_ < static_cast<int>(tasks_.size())) {
+          const bool wasOpen = !tasks_[static_cast<size_t>(taskEdit_)].done;
           tasks_[static_cast<size_t>(taskEdit_)] = taskDraft_;
+          if (wasOpen && taskDraft_.done && cal::spawnNext(tasks_, static_cast<size_t>(taskEdit_), today_)) {
+            message_ = "Next one due " + shortDate(tasks_.back().due);
+          }
         } else {
           if (tasks_.size() >= cal::kMaxTasks) {
-            message_ = "To-Do list is full";
+            message_ = "Task list is full";
             break;
           }
           taskDraft_.id = cal::nextTaskId(tasks_);
@@ -306,8 +328,23 @@ void DaybookActivity::drawCheck(const int x, const int y, const int size, const 
   renderer.drawLine(x2, y2, x3, y3, 3, black);
 }
 
+// The width the title may use in a list row, beside the check box and the small
+// text (a due date) on the right.
+static int titleRoom(GfxRenderer& renderer, const std::string& small) {
+  const int sw = renderer.getScreenWidth();
+  const int right = kM + (sw - 2 * kM) - 8;
+  const int tx = kM + 10 + 32 + 12;
+  const int rw = small.empty() ? 0 : renderer.getTextWidth(kSmall, small.c_str()) + 12;
+  return std::max(right - tx - rw, 16);
+}
+
+int DaybookActivity::taskLines(const size_t index, const std::string& small) const {
+  const std::string title = cal::foldForDisplay(tasks_[index].title);
+  return renderer.getTextWidth(kBold, title.c_str()) <= titleRoom(renderer, small) ? 1 : 2;
+}
+
 void DaybookActivity::taskRow(const int y, const int h, const size_t index, const bool inverted, const bool twoLine,
-                              const std::string& small, const std::string& corner) {
+                              const std::string& small, const std::string& corner, const int lines) {
   const cal::Task& t = tasks_[index];
   const int sw = renderer.getScreenWidth();
   const int w = sw - 2 * kM;
@@ -338,12 +375,25 @@ void DaybookActivity::taskRow(const int y, const int h, const size_t index, cons
     }
   } else {
     const int rw = small.empty() ? 0 : renderer.getTextWidth(kSmall, small.c_str()) + 12;
-    const std::string shown = renderer.truncatedText(kBold, title.c_str(), std::max(right - tx - std::max(rw, cw), 16));
-    const int ty = y + (h - lhB) / 2;
-    renderer.drawText(kBold, tx, ty, shown.c_str(), ink);
-    if (t.done) {
-      const int sy = ty + lhB / 2;
-      renderer.drawLine(tx, sy, tx + renderer.getTextWidth(kBold, shown.c_str()), sy, 2, ink);
+    const int room = std::max(right - tx - std::max(rw, cw), 16);
+    if (lines >= 2) {  // a long title takes two lines; what still does not fit is cut with "..."
+      const auto wrapped = renderer.wrappedText(kBold, title.c_str(), room, 2);
+      const int total = static_cast<int>(wrapped.size()) * lhB + (static_cast<int>(wrapped.size()) - 1) * 2;
+      int ty = y + (h - total) / 2;
+      for (const std::string& line : wrapped) {
+        renderer.drawText(kBold, tx, ty, line.c_str(), ink);
+        if (t.done)
+          renderer.drawLine(tx, ty + lhB / 2, tx + renderer.getTextWidth(kBold, line.c_str()), ty + lhB / 2, 2, ink);
+        ty += lhB + 2;
+      }
+    } else {
+      const std::string shown = renderer.truncatedText(kBold, title.c_str(), room);
+      const int ty = y + (h - lhB) / 2;
+      renderer.drawText(kBold, tx, ty, shown.c_str(), ink);
+      if (t.done) {
+        const int sy = ty + lhB / 2;
+        renderer.drawLine(tx, sy, tx + renderer.getTextWidth(kBold, shown.c_str()), sy, 2, ink);
+      }
     }
     if (rw > 0) renderer.drawText(kSmall, right - rw + 6, y + (h - lhS) / 2, small.c_str(), ink);
   }
@@ -351,7 +401,7 @@ void DaybookActivity::taskRow(const int y, const int h, const size_t index, cons
     renderer.drawRoundedRect(right - cw, y + h - lhS - 7, cw, lhS + 4, 1, 4, ink);
     renderer.drawText(kSmall, right - cw + 4, y + h - lhS - 5, cornerText.c_str(), ink);
   }
-  addHit(kM, y, w, h, Act::EditTask, static_cast<int32_t>(index));
+  addHit(kM, y, w, h, Act::ViewTask, static_cast<int32_t>(index));
   if (!corner.empty()) {  // a tap on the list's name goes to that list
     const int cwHit =
         std::min(renderer.getTextWidth(kSmall, renderer.truncatedText(kSmall, corner.c_str(), 200).c_str()) + 8, 208);
@@ -382,26 +432,50 @@ void DaybookActivity::drawTodo() {
   const Act acts[2] = {Act::OpenLists, Act::NewTask};
   const int barY = bottomBar(2, labels, acts);
 
-  const int rowH = renderer.getLineHeight(kBold) + 20;
+  const int lhB = renderer.getLineHeight(kBold);
+  const int rowH = lhB + 20;
   const int pagerH = renderer.getLineHeight(kBoldSmall) + 18;
   const int avail = barY - 8 - y;
-  int perPage = std::max(1, avail / rowH);
-  if (static_cast<int>(ix.size()) > perPage) perPage = std::max(1, (avail - pagerH - 6) / rowH);
-  pages_ = std::max(1, (static_cast<int>(ix.size()) + perPage - 1) / perPage);
+
+  // What each row says on the right, and how tall it is: one line, or two for a
+  // title that does not fit. Pages are packed by height, so a page holds as
+  // many rows as fit, whatever their size.
+  std::vector<std::string> smalls(ix.size());
+  std::vector<int> heights(ix.size());
+  for (size_t k = 0; k < ix.size(); ++k) {
+    const cal::Task& t = tasks_[ix[k]];
+    if (t.done) {
+      smalls[k] = doneLabel(t);
+    } else if (t.hasDue) {
+      smalls[k] = (cal::isOverdue(t, today_) ? "due " : "") + shortDate(t.due);
+    }
+    heights[k] = taskLines(ix[k], smalls[k]) >= 2 ? rowH + lhB + 2 : rowH;
+  }
+  const auto pack = [&](const int room) {
+    std::vector<size_t> starts{0};
+    int used = 0;
+    for (size_t k = 0; k < ix.size(); ++k) {
+      if (used > 0 && used + heights[k] > room) {
+        starts.push_back(k);
+        used = 0;
+      }
+      used += heights[k];
+    }
+    return starts;
+  };
+  std::vector<size_t> starts = pack(avail);
+  if (starts.size() > 1) starts = pack(avail - pagerH - 6);
+  pages_ = static_cast<int>(starts.size());
   page_ = std::clamp(page_, 0, pages_ - 1);
 
   if (ix.empty()) textBox(kBody, 0, y + 20, sw, rowH, "No tasks yet", true);
-  for (int i = 0; i < perPage; ++i) {
-    const size_t idx = static_cast<size_t>(page_ * perPage + i);
-    if (idx >= ix.size()) break;
-    const cal::Task& t = tasks_[ix[idx]];
-    const bool late = cal::isOverdue(t, today_);
-    std::string small;
-    if (t.done)
-      small = doneLabel(t);
-    else if (t.hasDue)
-      small = (late ? "due " : "") + shortDate(t.due);
-    taskRow(y + i * rowH, rowH - 4, ix[idx], late, false, small);
+  const size_t from = starts[static_cast<size_t>(page_)];
+  const size_t to = static_cast<size_t>(page_ + 1) < starts.size() ? starts[static_cast<size_t>(page_) + 1] : ix.size();
+  int ry = y;
+  for (size_t k = from; k < to; ++k) {
+    const bool late = cal::isOverdue(tasks_[ix[k]], today_);
+    taskRow(ry, heights[k] - 4, ix[k], late, false, smalls[k], "", heights[k] > rowH ? 2 : 1);
+    ry += heights[k];
   }
   if (pages_ > 1) drawPager(barY - 6 - pagerH, pagerH);
   drawScrollbar(y, barY - 8 - (pages_ > 1 ? pagerH + 6 : 0));
@@ -410,7 +484,7 @@ void DaybookActivity::drawTodo() {
 
 void DaybookActivity::drawLists() {
   const int sw = renderer.getScreenWidth();
-  int y = drawHeader("To-Do lists", "");
+  int y = drawHeader("Task lists", "");
   const char* labels[1] = {"+ List"};
   const Act acts[1] = {Act::NewList};
   const int barY = bottomBar(1, labels, acts);
@@ -463,6 +537,10 @@ void DaybookActivity::drawTaskForm() {
   }
 
   std::vector<int> rows{TTitle, TNote, TList, TDue};
+  if (taskDraft_.hasDue) {  // a repeat needs a due day
+    rows.push_back(TRepeat);
+    if (taskDraft_.repeat != cal::Repeat::None) rows.push_back(TEvery);
+  }
   if (taskEdit_ >= 0) rows.push_back(TDone);
 
   int barY = 0;
@@ -479,7 +557,8 @@ void DaybookActivity::drawTaskForm() {
   const int msgH = renderer.getLineHeight(kSmall) + 6;
   const int avail = barY - 6 - y - msgH - infoH;
   const int rowH = std::min(64, avail / static_cast<int>(rows.size()));
-  static constexpr const char* kLabel[TCount] = {"Task", "Note", "List", "Due", "Done"};
+  static constexpr const char* kLabel[TCount] = {"Task", "Note", "List", "Due", "Repeat", "Every", "Done"};
+  static constexpr const char* kRepeatName[] = {"Never", "Daily", "Weekly", "Monthly", "Yearly"};
   const int labelW = 84;
   const int rx = kM + labelW;
   const int rw = sw - kM - rx;
@@ -500,10 +579,20 @@ void DaybookActivity::drawTaskForm() {
       case TList:
         rowCycler(rx, ry, rw, h, Act::TaskField, base, listName(taskDraft_.list));
         break;
-      case TDue:  // tap the date itself to clear it, or to start one
-        rowStepper(rx, ry, rw, h, Act::TaskField, base, taskDraft_.hasDue ? cal::formatDate(taskDraft_.due) : "None",
-                   taskDraft_.hasDue ? weekdayName(taskDraft_.due) : "", true);
+      case TDue:  // a tap opens a month to pick from, which can also clear it
+        rowDate(rx, ry, rw, h, Act::TaskField, base, taskDraft_.hasDue ? cal::formatDate(taskDraft_.due) : "None",
+                taskDraft_.hasDue ? weekdayName(taskDraft_.due) : "");
         break;
+      case TRepeat:
+        rowCycler(rx, ry, rw, h, Act::TaskField, base, kRepeatName[static_cast<int>(taskDraft_.repeat)]);
+        break;
+      case TEvery: {
+        static constexpr const char* kUnit[] = {"", "day", "week", "month", "year"};
+        const std::string unit =
+            std::string(kUnit[static_cast<int>(taskDraft_.repeat)]) + (taskDraft_.every != 1 ? "s" : "");
+        rowStepper(rx, ry, rw, h, Act::TaskField, base, std::to_string(taskDraft_.every) + " " + unit, "", false);
+        break;
+      }
       case TDone:
         rowCycler(rx, ry, rw, h, Act::TaskField, base,
                   taskDraft_.done ? "Yes  " + shortDate(taskDraft_.doneOn != 0 ? taskDraft_.doneOn : today_) : "No");
@@ -517,6 +606,58 @@ void DaybookActivity::drawTaskForm() {
     textBox(kSmall, kM, y + static_cast<int>(rows.size()) * rowH, sw - 2 * kM, infoH, info, false);
   }
   if (!message_.empty()) textBox(kBoldSmall, 0, barY - msgH - 2, sw, msgH, message_, true);
+}
+
+// A task, read in full: its whole title, when it is due, whether it repeats, its
+// note. Edit opens the form; Done ticks it (or reopens it) and stays here.
+void DaybookActivity::drawTaskDetail() {
+  if (taskShown_ < 0 || taskShown_ >= static_cast<int>(tasks_.size())) {
+    view_ = View::Todo;
+    drawTodo();
+    return;
+  }
+  const size_t at = static_cast<size_t>(taskShown_);
+  const cal::Task& t = tasks_[at];
+  const int sw = renderer.getScreenWidth();
+  const int sh = renderer.getScreenHeight();
+  int y = drawHeader(listName(t.list), "", kBoldSmall);
+  const int lhB = renderer.getLineHeight(kBold);
+  const int lh = renderer.getLineHeight(kBody);
+  const std::string title = cal::foldForDisplay(t.title);
+  for (const std::string& line : renderer.wrappedText(kBold, title.c_str(), sw - 2 * kM, 4)) {
+    renderer.drawText(kBold, kM, y, line.c_str(), true);
+    y += lhB + 2;
+  }
+  y += 10;
+  const auto put = [&](const std::string& text) {
+    const std::string shown = cal::foldForDisplay(text);
+    for (const std::string& line : renderer.wrappedText(kBody, shown.c_str(), sw - 2 * kM, 6)) {
+      renderer.drawText(kBody, kM, y, line.c_str(), true);
+      y += lh + 2;
+    }
+    y += 8;
+  };
+  if (t.hasDue)
+    put((cal::isOverdue(t, today_) ? "Overdue, due " : "Due ") + weekdayName(t.due) + " " + shortDate(t.due));
+  if (t.repeat != cal::Repeat::None) {
+    static constexpr const char* kEach[] = {"", "daily", "weekly", "monthly", "yearly"};
+    static constexpr const char* kUnit[] = {"", "days", "weeks", "months", "years"};
+    put(t.every == 1 ? std::string("Repeats ") + kEach[static_cast<int>(t.repeat)]
+                     : "Repeats every " + std::to_string(t.every) + " " + kUnit[static_cast<int>(t.repeat)]);
+  }
+  if (t.done) put(doneLabel(t));
+  if (!t.note.empty()) put(t.note);
+  put("Created " + shortDate(t.created));
+
+  const int bh = lhB + 26;
+  const int by = sh - bh - kM;
+  const int gap = 8;
+  const int bw = (sw - 2 * kM - gap) / 2;
+  button(kM, by, bw, bh, "Edit", Act::EditTask, taskShown_);
+  button(kM + bw + gap, by, bw, bh, t.done ? "Reopen" : "Done", Act::ToggleTask, taskShown_, !t.done);
+  if (!message_.empty())
+    textBox(kBoldSmall, 0, by - renderer.getLineHeight(kBoldSmall) - 14, sw, renderer.getLineHeight(kBoldSmall) + 8,
+            message_, true);
 }
 
 void DaybookActivity::drawListForm() {
