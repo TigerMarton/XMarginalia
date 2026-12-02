@@ -458,6 +458,27 @@ int main() {
     CHECK(morning.tomorrow[0].text == "Conference" && morning.tomorrow[1].text == "Day off");
     CHECK(morning.tomorrow[2].text == "07:00 - Gym");
     CHECK(morning.tomorrow[3].kind == AgendaKind::Task && morning.tomorrow[3].text == "Call mum");
+    {  // a shared item says who sent it
+      std::vector<Event> se;
+      Event sh;
+      sh.id = 1;
+      sh.title = "Lunch";
+      sh.start = sh.end = today;
+      sh.allDay = true;
+      sh.from = "yx";
+      se.push_back(sh);
+      std::vector<Task> st;
+      Task tk;
+      tk.id = 1;
+      tk.title = "Milk";
+      tk.hasDue = true;
+      tk.due = today;
+      tk.from = "xy";
+      st.push_back(tk);
+      const Agenda ag = buildAgenda(se, st, today, 8 * 60, false);
+      CHECK(ag.today.size() == 2 && ag.today[0].text.find("Lunch #yx") != std::string::npos &&
+            ag.today[1].text == "Milk #xy");
+    }
 
     Agenda afternoon = buildAgenda(evs, ts, today, 16 * 60, true);
     CHECK(afternoon.pastEvents);  // Standup, Dentist and Trip home are over
@@ -877,6 +898,65 @@ int main() {
     IcsImport im = parseIcs(cal, 0, D(2026, 12, 1));
     CHECK(im.events.size() == 1 && im.events[0].from == "ABCDEFG" && im.tasks.size() == 1 && im.tasks[0].from == "Bob");
     CHECK(parseIcs(icsHeader() + icsEvent(plain, D(2026, 12, 1)) + icsFooter(), 0, 0).events[0].from.empty());
+    // picked dates and stars
+    {
+      Event pd;
+      pd.id = 1;
+      pd.title = "Course";
+      pd.start = D(2026, 12, 3);
+      pd.end = pd.start;
+      pd.allDay = true;
+      pd.repeat = Repeat::Dates;
+      pd.dates = {D(2026, 12, 10), D(2026, 12, 24)};
+      std::vector<Occurrence> oc;
+      occurrencesIn({pd}, D(2026, 12, 1), D(2026, 12, 31), oc);
+      CHECK(oc.size() == 3 && oc[0].start == D(2026, 12, 3) && oc[2].start == D(2026, 12, 24));
+      oc.clear();
+      occurrencesIn({pd}, D(2026, 12, 11), D(2026, 12, 20), oc);
+      CHECK(oc.empty());
+      std::vector<Event> back;
+      parse(serialize({pd}), back);
+      CHECK(back.size() == 1 && back[0].repeat == Repeat::Dates && back[0].dates == pd.dates && back[0].from.empty());
+      pd.from = "yx";
+      back.clear();
+      parse(serialize({pd}), back);
+      CHECK(back[0].from == "yx" && back[0].dates.size() == 2);
+      const std::string ics = icsHeader() + icsEvent(pd, D(2026, 12, 1)) + icsFooter();
+      CHECK(ics.find("RDATE;VALUE=DATE:20261210,20261224") != std::string::npos);
+      IcsImport ri = parseIcs(ics, 0, D(2026, 12, 1));
+      CHECK(ri.events.size() == 1 && ri.events[0].repeat == Repeat::Dates && ri.events[0].dates == pd.dates);
+      pd.allDay = false;
+      pd.startMin = 600;
+      pd.endMin = 660;
+      IcsImport rt = parseIcs(icsHeader() + icsEvent(pd, D(2026, 12, 1)) + icsFooter(), 0, D(2026, 12, 1));
+      CHECK(rt.events.size() == 1 && rt.events[0].dates == pd.dates && rt.events[0].startMin == 600);
+      Task a, b;
+      a.id = 1;
+      a.title = "plain";
+      a.created = D(2026, 12, 1);
+      b = a;
+      b.id = 2;
+      b.title = "starred";
+      b.star = true;
+      std::vector<Task> ts2{a, b}, tb;
+      parseTasks(serializeTasks(ts2), tb);
+      CHECK(tb.size() == 2 && !tb[0].star && tb[1].star && tb[1].from.empty());
+      b.from = "xy";
+      tb.clear();
+      parseTasks(serializeTasks({b}), tb);
+      CHECK(tb[0].star && tb[0].from == "xy");
+      std::vector<size_t> ix;
+      tasksOfList(ts2, kMainList, ix);
+      CHECK(ix.size() == 2 && ix[0] == 1);  // starred first
+      CHECK(icsTask(b, {}, 0).find("PRIORITY:1") != std::string::npos &&
+            parseIcs(icsHeader() + icsTask(b, {}, 0) + icsFooter(), 0, 0).tasks[0].star &&
+            !parseIcs(icsHeader() + icsTask(a, {}, 0) + icsFooter(), 0, 0).tasks[0].star);
+      Task due = b;
+      due.hasDue = true;
+      due.due = D(2026, 12, 2);
+      const Agenda ag = buildAgenda({}, {due}, D(2026, 12, 2), 8 * 60, false);
+      CHECK(ag.today.size() == 1 && ag.today[0].text == "* starred #xy");
+    }
     // settings
     Settings s;
     s.nick = "Martin";

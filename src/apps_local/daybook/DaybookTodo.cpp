@@ -106,6 +106,9 @@ void DaybookActivity::taskTap(const int field, const int zone) {
       taskDraft_.every = static_cast<uint16_t>(std::clamp(static_cast<int>(taskDraft_.every) + delta, 1, 99));
       break;
     }
+    case TStar:
+      taskDraft_.star = !taskDraft_.star;
+      break;
     case TDone:
       taskDraft_.done = !taskDraft_.done;
       taskDraft_.doneOn = taskDraft_.done ? today_ : 0;
@@ -359,10 +362,13 @@ int DaybookActivity::taskRoom(const cal::Task& t, const std::string& small, cons
   return std::max(right - tx - std::max({rw, cw, tagWidth(t.from)}), 16);
 }
 
+// "* " in front of a starred task's name.
+static std::string starred(const cal::Task& t) { return t.star ? "* " : ""; }
+
 int DaybookActivity::taskLines(const size_t index, const std::string& small, const std::string& corner,
                                const bool twoLine) const {
   const cal::Task& t = tasks_[index];
-  return static_cast<int>(fitTitle(t.title, taskRoom(t, small, corner, twoLine), true).lines.size());
+  return static_cast<int>(fitTitle(starred(t) + t.title, taskRoom(t, small, corner, twoLine), true).lines.size());
 }
 
 void DaybookActivity::taskRow(const int y, const int h, const size_t index, const bool inverted, const bool twoLine,
@@ -391,7 +397,7 @@ void DaybookActivity::taskRow(const int y, const int h, const size_t index, cons
   const int top = twoLine ? y + 6 + lhS : y;          // where the title's space begins
   const int avail = twoLine ? h - (6 + lhS) - 4 : h;  // and how tall it is
   const bool allowTwo = avail >= 2 * lhBS + 8 - (twoLine ? 6 : 0);
-  const TitleFit fit = fitTitle(t.title, room, allowTwo);
+  const TitleFit fit = fitTitle(starred(t) + t.title, room, allowTwo);
   const int fh = renderer.getLineHeight(fit.font);
   const int total = static_cast<int>(fit.lines.size()) * fh + (static_cast<int>(fit.lines.size()) - 1) * 2;
   int ty = twoLine ? top : top + (avail - total) / 2;
@@ -564,7 +570,7 @@ void DaybookActivity::drawTaskForm() {
     return;
   }
 
-  std::vector<int> rows{TTitle, TNote, TList, TDue};
+  std::vector<int> rows{TTitle, TNote, TStar, TList, TDue};
   if (taskDraft_.hasDue) {  // a repeat needs a due day
     rows.push_back(TRepeat);
     if (taskDraft_.repeat != cal::Repeat::None) rows.push_back(TEvery);
@@ -585,7 +591,7 @@ void DaybookActivity::drawTaskForm() {
   const int msgH = renderer.getLineHeight(kSmall) + 6;
   const int avail = barY - 6 - y - msgH - infoH;
   const int rowH = std::min(64, avail / static_cast<int>(rows.size()));
-  static constexpr const char* kLabel[TCount] = {"Task", "Note", "List", "Due", "Repeat", "Every", "Done"};
+  static constexpr const char* kLabel[TCount] = {"Task", "Note", "List", "Due", "Repeat", "Every", "Done", "Star"};
   static constexpr const char* kRepeatName[] = {"Never", "Daily", "Weekly", "Monthly", "Yearly"};
   const int labelW = 84;
   const int rx = kM + labelW;
@@ -621,6 +627,9 @@ void DaybookActivity::drawTaskForm() {
         rowStepper(rx, ry, rw, h, Act::TaskField, base, std::to_string(taskDraft_.every) + " " + unit, "", false);
         break;
       }
+      case TStar:
+        rowCycler(rx, ry, rw, h, Act::TaskField, base, taskDraft_.star ? "Yes *" : "No");
+        break;
       case TDone:
         rowCycler(rx, ry, rw, h, Act::TaskField, base,
                   taskDraft_.done ? "Yes  " + shortDate(taskDraft_.doneOn != 0 ? taskDraft_.doneOn : today_) : "No");
@@ -651,7 +660,7 @@ void DaybookActivity::drawTaskDetail() {
   int y = drawHeader(listName(t.list), "", kBoldSmall);
   const int lhB = renderer.getLineHeight(kBold);
   const int lh = renderer.getLineHeight(kBody);
-  const std::string title = cal::foldForDisplay(t.title);
+  const std::string title = cal::foldForDisplay(starred(t) + t.title);
   for (const std::string& line : renderer.wrappedText(kBold, title.c_str(), sw - 2 * kM, 4)) {
     renderer.drawText(kBold, kM, y, line.c_str(), true);
     y += lhB + 2;
@@ -681,10 +690,11 @@ void DaybookActivity::drawTaskDetail() {
   const int bh = lhB + 26;
   const int by = sh - bh - kM;
   const int gap = 8;
-  const int bw = (sw - 2 * kM - 2 * gap) / 3;
+  const int bw = (sw - 2 * kM - 3 * gap) / 4;
   button(kM, by, bw, bh, "Edit", Act::EditTask, taskShown_);
   button(kM + bw + gap, by, bw, bh, "Send", Act::ShareItem, taskShown_);
-  button(kM + 2 * (bw + gap), by, bw, bh, t.done ? "Reopen" : "Done", Act::ToggleTask, taskShown_, !t.done);
+  button(kM + 2 * (bw + gap), by, bw, bh, "Copy", Act::CopyItem, taskShown_);
+  button(kM + 3 * (bw + gap), by, bw, bh, t.done ? "Reopen" : "Done", Act::ToggleTask, taskShown_, !t.done);
   if (!message_.empty())
     textBox(kBoldSmall, 0, by - renderer.getLineHeight(kBoldSmall) - 14, sw, renderer.getLineHeight(kBoldSmall) + 8,
             message_, true);

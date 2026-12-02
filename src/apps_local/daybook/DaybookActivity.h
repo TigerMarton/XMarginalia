@@ -116,8 +116,11 @@ class DaybookActivity final : public Activity {
     GateTap,  // value: the number tapped
     ToggleLock,
     EditNick,
+    CopyItem,  // value: the index (event or task, by the view)
+    BackupNow,
+    RestoreBackup,
   };
-  enum class DateTarget : uint8_t { Start, End, Until, Due };
+  enum class DateTarget : uint8_t { Start, End, Until, Due, Dates, CopyTo };
   enum Field : uint8_t {
     FTitle,
     FLocation,
@@ -130,11 +133,12 @@ class DaybookActivity final : public Activity {
     FRepeat,
     FEvery,
     FUntil,
+    FDates,
     FTodo,
     FList,
     FCount,
   };
-  enum TaskFieldId : uint8_t { TTitle, TNote, TList, TDue, TRepeat, TEvery, TDone, TCount };
+  enum TaskFieldId : uint8_t { TTitle, TNote, TList, TDue, TRepeat, TEvery, TDone, TStar, TCount };
   struct Hit {
     int16_t x, y, w, h;
     Act act;
@@ -206,6 +210,8 @@ class DaybookActivity final : public Activity {
   View trashView_ = View::Month;         // ...this one; leaving it clears Undo
   size_t gotEvents_ = 0, gotTasks_ = 0;  // what the last import added
   int gotEventAt_ = -1, gotTaskAt_ = -1;
+  int copySource_ = -1;  // the event or task being copied to another day
+  bool copyIsTask_ = false;
 
   // Hand-off to the loop task
   std::vector<Hit> hits_;
@@ -257,8 +263,9 @@ class DaybookActivity final : public Activity {
   int taskRoom(const daybook::Task& t, const std::string& small, const std::string& corner, bool twoLine) const;
   int taskLines(size_t index, const std::string& small, const std::string& corner = std::string(),
                 bool twoLine = false) const;  // 1, or 2 when the title needs two lines
-  void exportIcs();
-  void importIcs();
+  void exportIcs(const char* path = nullptr);
+  void importIcs(const char* path = nullptr);
+  void copyTo(daybook::Day day);
   void importText(const std::string& text, bool fromOther = false);
   void showGate();
   void drawGate();

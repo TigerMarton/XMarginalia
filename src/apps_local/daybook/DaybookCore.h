@@ -34,7 +34,9 @@ Day addMonths(Day day, int months);
 // them would not be read back.
 Day clampDay(Day day);
 
-enum class Repeat : uint8_t { None, Daily, Weekly, Monthly, Yearly };
+// Dates = the start day plus a list of other days picked by hand (events only).
+enum class Repeat : uint8_t { None, Daily, Weekly, Monthly, Yearly, Dates };
+constexpr size_t kMaxDates = 24;  // picked days besides the start
 
 constexpr size_t kMaxEvents = 400;
 constexpr size_t kMaxFrom = 7;  // the name tag of whoever shared an item
@@ -56,8 +58,9 @@ struct Event {
   Repeat repeat = Repeat::None;
   uint16_t every = 1;  // every N days / weeks / months / years
   bool hasUntil = false;
-  Day until = 0;     // last day an occurrence may START on
-  std::string from;  // who it came from when shared by another reader (a short name tag), else empty
+  Day until = 0;           // last day an occurrence may START on
+  std::string from;        // who it came from when shared by another reader (a short name tag), else empty
+  std::vector<Day> dates;  // Repeat::Dates: the other days it happens on, sorted, never the start itself
 };
 
 // One showing of an event: [start, end] in days. Repeats shift both.
@@ -134,7 +137,8 @@ struct Task {
   int doneMin = -1;              // minute of the day it was ticked, -1 when not known
   Repeat repeat = Repeat::None;  // needs a due day; ticking it leaves a fresh copy due next time
   uint16_t every = 1;
-  std::string from;  // as for Event
+  std::string from;   // as for Event
+  bool star = false;  // marked important: sorts first and shows a star
 };
 
 struct TaskList {

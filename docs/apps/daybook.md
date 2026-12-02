@@ -33,6 +33,17 @@ A calendar and task lists in one app, on the Apps shelf. Touch only.
   there is skipped. The calendar travels as `daybook-share.txt` in the card's top folder (the transfer only
   carries some file types); Daybook deletes it after use. When exactly one event or task arrives it opens in
   the usual preview (Back returns to Settings); more than one gives a count.
+- **Star.** A task's edit form has a *Star* row. Starred open tasks sort first (in the list, the day and Overdue), show
+  `*` in front of the name, and the sleep-screen agenda shows the `*` too. In .ics it is `PRIORITY:1`; priorities 1 to 4
+  import as a star.
+- **Copy.** *Copy* on an event or task preview asks for a day, makes a copy there (an event keeps its length, repeats
+  and picked dates move with it; a task is reopened) and opens the copy. The sender's name tag is not copied.
+- **Pick dates.** An event's *Repeat* can be *Pick dates*: the start day plus up to 24 other days chosen on a month
+  grid (chosen days are inverted; tap again to remove; *Done* goes back, *Clear* removes all). In .ics it is `RDATE`.
+  The web page keeps the picked days but they are chosen on the device.
+- **Back up.** Settings > *Back up now* writes the whole calendar to `/daybook/backup.ics` (replacing the last one);
+  *Restore from backup* adds back what is missing (same name and day is left alone, so edits are not undone and
+  deleted items return).
 - **Name tag.** Settings > *Your name tag* sets a short name (up to 7 characters). It is sent with what you share, and
   what arrives carries it: a `#name` tag in the top right corner of the row and a "Shared by #name" line in the
   detail. Something that arrives with no tag shows `#other`.
@@ -42,6 +53,7 @@ A calendar and task lists in one app, on the Apps shelf. Touch only.
   a hundred possibilities and the number is found by trying them all (that is how the agenda opens the files without
   asking), so it only stops a casual look at the card. The web page asks for the number first, then reads and writes the locked files; the .ics
   export is written in plain text.
+- **Agenda.** Shared items show ` #name` after the title on the sleep-screen agenda.
 - **Long names.** A title too long for its row is set smaller and wrapped onto a second line, then cut with "...";
   the same goes for any text box.
 - **Find.** Words typed anywhere in an event's name, place or note, or in a task. Case and accents do not matter.

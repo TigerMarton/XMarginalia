@@ -13,7 +13,7 @@ namespace {
 
 constexpr const char* kTag = "DBP";
 constexpr const char* kName = "daybook";
-constexpr const char* kVersion = "1.2.0";  // bump when the script changes: Settings then offers "Update"
+constexpr const char* kVersion = "1.3.0";  // bump when the script changes: Settings then offers "Update"
 
 const char kReadme[] =
     "Daybook\n"
@@ -98,16 +98,17 @@ CrossPoint.registerPlugin(async (container, api) => {
       if (e.start == null || e.end == null || e.end < e.start) continue;
       e.allDay = f[5] === '1';
       e.startMin = clamp(int(f[6]), 0, 1439); e.endMin = clamp(int(f[7]), 0, 1439);
-      const r = int(f[8]); e.repeat = r >= 0 && r <= 4 ? r : 0;
+      const r = int(f[8]); e.repeat = r >= 0 && r <= 5 ? r : 0;
       e.every = clamp(int(f[9]), 1, 999);
       e.until = f[10] !== '-' ? parseDay(f[10]) : null;
       e.place = cut(unesc(f[11]), LIM.place); e.note = cut(unesc(f[12]), LIM.note);
       e.from = f[13] ? cut(unesc(f[13]), 7) : '';  // who shared it, kept as the device wrote it
+      e.dates = e.repeat === 5 && f[14] ? f[14].split(',').map(parseDay).filter((d) => d != null && d !== e.start).slice(0, 24) : [];  // hand-picked days
       out.push(e);
     }
     return out;
   };
-  const putEvents = (v) => 'V1\n' + v.map((e) => ['E', e.id, esc(e.title), iso(e.start), iso(e.end), e.allDay ? 1 : 0, e.startMin, e.endMin, e.repeat, e.every, e.until != null ? iso(e.until) : '-', esc(e.place), esc(e.note)].concat(e.from ? [esc(e.from)] : []).join('\t') + '\n').join('');
+  const putEvents = (v) => 'V1\n' + v.map((e) => ['E', e.id, esc(e.title), iso(e.start), iso(e.end), e.allDay ? 1 : 0, e.startMin, e.endMin, e.repeat, e.every, e.until != null ? iso(e.until) : '-', esc(e.place), esc(e.note)].concat(e.from || (e.dates && e.dates.length) ? [esc(e.from || '')] : [], e.dates && e.dates.length ? [e.dates.map(iso).join(',')] : []).join('\t') + '\n').join('');
   const parseTasks = (text) => {
     if (enc.encode(text).length > LIM.taskFile) throw new Error('tasks file is too big');
     const out = [];
@@ -126,11 +127,12 @@ CrossPoint.registerPlugin(async (container, api) => {
       t.rep = t.due != null && +f[9] >= 1 && +f[9] <= 4 ? +f[9] : 0;  // repeat kept as the app wrote it
       t.every = t.rep ? Math.min(99, Math.max(1, +f[10] || 1)) : 1;
       t.from = f[11] ? cut(unesc(f[11]), 7) : '';
+      t.star = f[12] === '1';
       out.push(t);
     }
     return out;
   };
-  const putTasks = (v) => 'V1\n' + v.map((t) => ['T', t.id, t.list, esc(t.title), iso(t.created), t.due != null ? iso(t.due) : '-', t.done ? iso(t.doneOn) : '-', esc(t.note)].concat(t.rep || t.from ? [t.done && t.doneMin != null ? t.doneMin : '-', t.rep || 0, t.every || 1].concat(t.from ? [esc(t.from)] : []) : (t.done && t.doneMin != null ? [t.doneMin] : [])).join('\t') + '\n').join('');
+  const putTasks = (v) => 'V1\n' + v.map((t) => ['T', t.id, t.list, esc(t.title), iso(t.created), t.due != null ? iso(t.due) : '-', t.done ? iso(t.doneOn) : '-', esc(t.note)].concat(t.rep || t.from || t.star ? [t.done && t.doneMin != null ? t.doneMin : '-', t.rep || 0, t.every || 1].concat(t.from || t.star ? [esc(t.from || '')] : [], t.star ? ['1'] : []) : (t.done && t.doneMin != null ? [t.doneMin] : [])).join('\t') + '\n').join('');
   const parseLists = (text) => {
     const out = [];
     for (const line of text.split('\n')) {
@@ -211,6 +213,7 @@ CrossPoint.registerPlugin(async (container, api) => {
       const dur = ev.end > ev.start ? ev.end - ev.start : 0;
       const add = (s) => { if (s + dur >= from && s <= to) out.push({ ev, i, start: s, end: s + dur }); };
       if (!ev.repeat) return add(ev.start);
+      if (ev.repeat === 5) { add(ev.start); (ev.dates || []).forEach((d) => add(d)); return; }
       const every = Math.max(ev.every, 1), limit = ev.until != null ? Math.min(to, ev.until) : to;
       if (ev.repeat === 1 || ev.repeat === 2) {
         const per = every * (ev.repeat === 2 ? 7 : 1);
@@ -245,8 +248,11 @@ CrossPoint.registerPlugin(async (container, api) => {
       if (v.start == null) throw new Error('Pick a start date');
       e.start = v.start; e.end = v.end != null && v.end >= v.start ? v.end : v.start;
       e.startMin = e.allDay ? 0 : clamp(v.startMin | 0, 0, 1439); e.endMin = e.allDay ? 0 : clamp(v.endMin | 0, 0, 1439);
-      e.repeat = clamp(v.repeat | 0, 0, 4); e.every = clamp(v.every | 0 || 1, 1, 999);
-      e.until = e.repeat && v.until != null && v.until >= e.start ? v.until : null;
+      e.repeat = clamp(v.repeat | 0, 0, 5); e.every = clamp(v.every | 0 || 1, 1, 999);
+      const prior = v.id ? d.events.find((x) => x.id === v.id) : null;
+      e.dates = e.repeat === 5 && prior && prior.dates ? prior.dates.filter((x) => x !== e.start) : [];  // the picked days are set on the device
+      if (e.repeat === 5 && !e.dates.length) e.repeat = 0;
+      e.until = e.repeat && e.repeat !== 5 && v.until != null && v.until >= e.start ? v.until : null;
       const at = v.id ? d.events.findIndex((x) => x.id === v.id) : -1;
       if (at >= 0) { e.id = v.id; e.from = d.events[at].from || ''; d.events[at] = e; } else {
         if (d.events.length >= LIM.events) throw new Error('The event list is full');
@@ -272,7 +278,7 @@ CrossPoint.registerPlugin(async (container, api) => {
     taskSave: (v) => op(async () => {
       const d = { tasks: parseTasks(await rd(FILES.t)), lists: parseLists(await rd(FILES.l)) };
       repair(d);
-      const t = { title: cap(clip(v.title, LIM.title).trim()), note: clip(v.note, LIM.note), list: d.lists.some((l) => l.id === v.list) ? v.list : MAIN, due: v.due != null ? v.due : null };
+      const t = { title: cap(clip(v.title, LIM.title).trim()), note: clip(v.note, LIM.note), list: d.lists.some((l) => l.id === v.list) ? v.list : MAIN, due: v.due != null ? v.due : null, star: !!v.star };
       if (!t.title) throw new Error('Give it a title');
       const at = v.id ? d.tasks.findIndex((x) => x.id === v.id) : -1;
       if (at >= 0) { const o = d.tasks[at]; Object.assign(t, { id: o.id, created: o.created, done: o.done, doneOn: o.doneOn, doneMin: o.doneMin, rep: t.due != null ? o.rep : 0, every: o.every, from: o.from || '' }); d.tasks[at] = t; } else {
@@ -432,7 +438,7 @@ CrossPoint.registerPlugin(async (container, api) => {
 
   const taskRow = (t, withList) => h('div', { class: 'row' + (t.done ? ' done' : isOver(t) ? ' over' : ''), onclick: () => taskDialog(t) },
     h('input', { type: 'checkbox', checked: t.done, onclick: (e) => e.stopPropagation(), onchange: () => { run(ops.taskToggle(t.id)); } }),
-    h('div', { class: 'grow' }, h('div', { class: 'tt' }, t.title), h('div', { class: 'sub' }, taskSub(t, withList) + (t.from ? ' \u00b7 #' + t.from : ''))),
+    h('div', { class: 'grow' }, h('div', { class: 'tt' }, (t.star ? '\u2605 ' : '') + t.title), h('div', { class: 'sub' }, taskSub(t, withList) + (t.from ? ' \u00b7 #' + t.from : ''))),
     xBtn(() => delTask(t)));
   const evRow = (o) => h('div', { class: 'row', onclick: () => eventDialog(o.ev) },
     h('div', { class: 'tag' }, o.ev.allDay ? 'all day' : hm(o.ev.startMin)),
@@ -540,7 +546,7 @@ CrossPoint.registerPlugin(async (container, api) => {
     const all = h('input', { type: 'checkbox', checked: ev ? ev.allDay : true });
     const from = h('input', { type: 'time', value: ev && !ev.allDay ? hm(ev.startMin) : '09:00' }), to = h('input', { type: 'time', value: ev && ev.endMin ? hm(ev.endMin) : '' });
     const times = h('div', { class: 'two' }, field('From', from), field('To', to));
-    const rep = h('select', {}, ['Never', 'Daily', 'Weekly', 'Monthly', 'Yearly'].map((n, i) => h('option', { value: i, selected: ev ? ev.repeat === i : i === 0 }, n)));
+    const rep = h('select', {}, ['Never', 'Daily', 'Weekly', 'Monthly', 'Yearly'].concat(ev && ev.repeat === 5 ? ['Picked dates'] : []).map((n, i) => h('option', { value: i, selected: ev ? ev.repeat === i : i === 0 }, n)));
     const every = h('input', { type: 'number', min: 1, max: 999, value: ev ? ev.every : 1 });
     const until = dateField('Repeat until', ev ? ev.until : null);
     const place = h('input', { type: 'text', maxlength: 60, value: ev ? ev.place : '' }), note = h('input', { type: 'text', maxlength: 240, value: ev ? ev.note : '' });
@@ -562,10 +568,11 @@ CrossPoint.registerPlugin(async (container, api) => {
     const list = h('select', {}, S.d.lists.map((l) => h('option', { value: l.id, selected: t ? t.list === l.id : l.id === S.cur }, l.name)));
     const due = dateField('Due', t ? t.due : day);
     const note = h('input', { type: 'text', maxlength: 240, value: t ? t.note : '' });
-    const body = h('div', {}, field('Task', title), field('List', list), due.node, field('Note', note));
+    const star = h('input', { type: 'checkbox', checked: !!(t && t.star) });
+    const body = h('div', {}, field('Task', title), field('List', list), due.node, field('Note', note), h('label', { class: 'chk' }, star, 'Starred (important)'));
     const save = h('button', { class: 'pri', onclick: () => {
       if (!title.value.trim()) return toast('Give it a title', true);
-      d.close(); run(ops.taskSave({ id: t ? t.id : 0, title: title.value, list: +list.value, note: note.value, due: parseDay(due.inp.value) }), 'Saved');
+      d.close(); run(ops.taskSave({ id: t ? t.id : 0, title: title.value, list: +list.value, note: note.value, due: parseDay(due.inp.value), star: star.checked }), 'Saved');
     } }, 'Save');
     const d = dlg(t ? 'Edit task' : 'New task', body, [save, h('button', { onclick: () => d.close() }, 'Cancel'), h('span', { class: 'grow' }),
       t && h('button', { class: 'bad', onclick: () => { d.close(); delTask(t); } }, 'Delete')]);

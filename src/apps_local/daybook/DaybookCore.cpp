@@ -79,6 +79,11 @@ void occurrencesIn(const std::vector<Event>& events, const Day from, const Day t
       add(s0);
       continue;
     }
+    if (ev.repeat == Repeat::Dates) {
+      add(s0);
+      for (const Day d : ev.dates) add(d);
+      continue;
+    }
     const int every = ev.every < 1 ? 1 : ev.every;
     const Day limit = ev.hasUntil ? std::min(to, ev.until) : to;
     if (ev.repeat == Repeat::Daily || ev.repeat == Repeat::Weekly) {
@@ -288,9 +293,13 @@ std::string serialize(const std::vector<Event>& events) {
     putEscaped(out, ev.location);
     out += '\t';
     putEscaped(out, ev.note);
-    if (!ev.from.empty()) {  // a 13th column, only when there is something to say
+    if (!ev.from.empty() || !ev.dates.empty()) {  // a 13th column, only when there is something to say
       out += '\t';
       putEscaped(out, ev.from);
+    }
+    if (!ev.dates.empty()) {  // and a 14th: the picked days, comma separated
+      out += '\t';
+      for (size_t i = 0; i < ev.dates.size(); ++i) out += (i ? "," : "") + formatDate(ev.dates[i]);
     }
     out += '\n';
   }
@@ -327,12 +336,25 @@ size_t parse(const std::string& text, std::vector<Event>& out) {
     ev.startMin = static_cast<int16_t>(std::clamp(std::atoi(f[5].c_str()), 0, 1439));
     ev.endMin = static_cast<int16_t>(std::clamp(std::atoi(f[6].c_str()), 0, 1439));
     const int rep = std::atoi(f[7].c_str());
-    ev.repeat = rep >= 0 && rep <= 4 ? static_cast<Repeat>(rep) : Repeat::None;
+    ev.repeat = rep >= 0 && rep <= 5 ? static_cast<Repeat>(rep) : Repeat::None;
     ev.every = static_cast<uint16_t>(std::clamp(std::atoi(f[8].c_str()), 1, 999));
     ev.hasUntil = f[9] != "-" && parseDate(f[9], ev.until);
     ev.location = clip(unescape(f[10]), kMaxLocation);
     ev.note = clip(unescape(f[11]), kMaxNote);
     if (f.size() > 12) ev.from = clip(unescape(f[12]), kMaxFrom);
+    if (f.size() > 13 && ev.repeat == Repeat::Dates) {
+      size_t a = 0;
+      while (a < f[13].size() && ev.dates.size() < kMaxDates) {
+        size_t e = f[13].find(',', a);
+        if (e == std::string::npos) e = f[13].size();
+        Day d = 0;
+        if (parseDate(f[13].substr(a, e - a), d) && d != ev.start) ev.dates.push_back(d);
+        a = e + 1;
+      }
+      std::sort(ev.dates.begin(), ev.dates.end());
+      ev.dates.erase(std::unique(ev.dates.begin(), ev.dates.end()), ev.dates.end());
+    }
+    if (ev.repeat == Repeat::Dates) ev.hasUntil = false;
     out.push_back(ev);
   }
   return out.size();
@@ -385,13 +407,15 @@ std::string serializeTasks(const std::vector<Task>& tasks) {
     out += '\t';
     putEscaped(out, t.note);
     const bool hasMin = t.done && t.doneMin >= 0 && t.doneMin < 1440;
-    if (t.repeat != Repeat::None || !t.from.empty()) {  // columns: done minute (or -), repeat, every [, from]
+    if (t.repeat != Repeat::None || !t.from.empty() ||
+        t.star) {  // columns: done minute (or -), repeat, every [, from [, star]]
       out += '\t' + (hasMin ? std::to_string(t.doneMin) : std::string("-"));
       out += '\t' + std::to_string(static_cast<int>(t.repeat)) + '\t' + std::to_string(t.every);
-      if (!t.from.empty()) {
+      if (!t.from.empty() || t.star) {
         out += '\t';
         putEscaped(out, t.from);
       }
+      if (t.star) out += "\t1";
     } else if (hasMin) {
       out += '\t' + std::to_string(t.doneMin);
     }
@@ -430,6 +454,7 @@ size_t parseTasks(const std::string& text, std::vector<Task>& out) {
       t.every = static_cast<uint16_t>(std::clamp(std::atoi(f[9].c_str()), 1, 99));
     }
     if (f.size() > 10) t.from = clip(unescape(f[10]), kMaxFrom);
+    t.star = f.size() > 11 && f[11] == "1";
     out.push_back(t);
   }
   return out.size();
@@ -502,6 +527,7 @@ Day nextDue(const Day due, const Repeat repeat, const int every, const Day today
       case Repeat::Yearly:
         next = addMonths(next, 12 * n);
         break;
+      case Repeat::Dates:
       case Repeat::None:
         return due;
     }
@@ -565,6 +591,7 @@ void tasksOfList(const std::vector<Task>& tasks, const uint32_t list, std::vecto
     const Task& y = tasks[b];
     if (x.done != y.done) return !x.done;
     if (!x.done) {
+      if (x.star != y.star) return x.star;  // starred first
       if (x.hasDue != y.hasDue) return x.hasDue;
       if (x.hasDue && x.due != y.due) return x.due < y.due;
       if (x.created != y.created) return x.created < y.created;
@@ -582,6 +609,7 @@ void tasksDueOn(const std::vector<Task>& tasks, const Day day, std::vector<size_
   }
   std::sort(out.begin(), out.end(), [&tasks](const size_t a, const size_t b) {
     if (tasks[a].done != tasks[b].done) return !tasks[a].done;
+    if (tasks[a].star != tasks[b].star) return tasks[a].star;
     return tasks[a].id < tasks[b].id;
   });
 }
@@ -592,6 +620,7 @@ void overdueTasks(const std::vector<Task>& tasks, const Day today, std::vector<s
     if (isOverdue(tasks[i], today)) out.push_back(i);
   }
   std::sort(out.begin(), out.end(), [&tasks](const size_t a, const size_t b) {
+    if (tasks[a].star != tasks[b].star) return tasks[a].star;
     if (tasks[a].due != tasks[b].due) return tasks[a].due < tasks[b].due;
     return tasks[a].id < tasks[b].id;
   });
@@ -792,6 +821,13 @@ std::string agendaEvent(const Event& e, const Occurrence& o, const Day day, cons
 }
 }  // namespace
 
+static std::string starMark(const Task& t) { return t.star ? "* " : ""; }
+
+// " #nick" after a shared item, so the sleep screen shows who sent it.
+static std::string fromTag(const std::string& from) {
+  return from.empty() ? std::string() : " #" + foldForDisplay(from);
+}
+
 Agenda buildAgenda(const std::vector<Event>& events, const std::vector<Task>& tasks, const Day today,
                    const int nowMinutes, const bool twelveHour) {
   Agenda a;
@@ -803,12 +839,14 @@ Agenda buildAgenda(const std::vector<Event>& events, const std::vector<Task>& ta
       a.pastEvents = true;
       continue;
     }
-    a.today.push_back({AgendaKind::Event, agendaEvent(e, o, today, twelveHour)});
+    a.today.push_back({AgendaKind::Event, agendaEvent(e, o, today, twelveHour) + fromTag(e.from)});
   }
   std::vector<size_t> ix;
   tasksDueOn(tasks, today, ix);
   for (const size_t i : ix) {
-    if (!tasks[i].done) a.today.push_back({AgendaKind::Task, foldForDisplay(tasks[i].title)});
+    if (!tasks[i].done)
+      a.today.push_back(
+          {AgendaKind::Task, starMark(tasks[i]) + foldForDisplay(tasks[i].title) + fromTag(tasks[i].from)});
   }
   overdueTasks(tasks, today, ix);
   a.overdue = ix.size();
@@ -816,11 +854,13 @@ Agenda buildAgenda(const std::vector<Event>& events, const std::vector<Task>& ta
   occurrencesOn(events, today + 1, occ);
   for (const Occurrence& o : occ) {
     const Event& e = events[o.event];
-    a.tomorrow.push_back({AgendaKind::Event, agendaEvent(e, o, today + 1, twelveHour)});
+    a.tomorrow.push_back({AgendaKind::Event, agendaEvent(e, o, today + 1, twelveHour) + fromTag(e.from)});
   }
   tasksDueOn(tasks, today + 1, ix);
   for (const size_t i : ix) {
-    if (!tasks[i].done) a.tomorrow.push_back({AgendaKind::Task, foldForDisplay(tasks[i].title)});
+    if (!tasks[i].done)
+      a.tomorrow.push_back(
+          {AgendaKind::Task, starMark(tasks[i]) + foldForDisplay(tasks[i].title) + fromTag(tasks[i].from)});
   }
   return a;
 }

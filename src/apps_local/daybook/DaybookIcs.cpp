@@ -53,7 +53,7 @@ std::string ymdhms(const Day day, const int minutes) {
 }
 
 void putRule(std::string& out, const Repeat repeat, const int every, const bool hasUntil, const Day until) {
-  if (repeat == Repeat::None) return;
+  if (repeat == Repeat::None || repeat == Repeat::Dates) return;  // picked days go out as RDATE
   static constexpr const char* kFreq[] = {"", "DAILY", "WEEKLY", "MONTHLY", "YEARLY"};
   std::string rule = std::string("RRULE:FREQ=") + kFreq[static_cast<int>(repeat)];
   if (every > 1) rule += ";INTERVAL=" + std::to_string(every);
@@ -213,6 +213,7 @@ Day untilFromCount(const Day start, const Rule& r) {
       case Repeat::Yearly:
         d = addMonths(d, 12 * r.every);
         break;
+      case Repeat::Dates:
       case Repeat::None:
         return d;
     }
@@ -265,6 +266,13 @@ std::string icsEvent(const Event& ev, const Day today) {
     putLine(out, s);
   }
   putRule(out, ev.repeat, ev.every, ev.hasUntil, ev.until);
+  if (ev.repeat == Repeat::Dates && !ev.dates.empty()) {  // the hand-picked days
+    std::string days = ev.allDay ? "RDATE;VALUE=DATE:" : "RDATE:";
+    for (size_t i = 0; i < ev.dates.size(); ++i) {
+      days += (i ? "," : "") + (ev.allDay ? ymd(ev.dates[i]) : ymdhms(ev.dates[i], ev.startMin));
+    }
+    putLine(out, days);
+  }
   if (!ev.from.empty()) {
     s = "X-DAYBOOK-FROM:";
     putText(s, ev.from);
@@ -304,6 +312,7 @@ std::string icsTask(const Task& t, const std::vector<TaskList>& lists, const Day
     }
   }
   if (t.hasDue) putRule(out, t.repeat, t.every, false, 0);
+  if (t.star) putLine(out, "PRIORITY:1");
   if (!t.from.empty()) {
     s = "X-DAYBOOK-FROM:";
     putText(s, t.from);
@@ -396,6 +405,26 @@ IcsImport parseIcs(const std::string& text, const int utcOffsetMinutes, const Da
           ev.until = untilFromCount(ev.start, rule);
         }
       }
+      if (ev.repeat == Repeat::None) {  // RDATE lines: the extra days become a hand-picked list
+        for (const Prop& p : props) {
+          if (p.name != "RDATE") continue;
+          size_t at = 0;
+          while (at <= p.value.size() && ev.dates.size() < kMaxDates) {
+            size_t comma = p.value.find(',', at);
+            if (comma == std::string::npos) comma = p.value.size();
+            When w = parseWhen(trim(p.value.substr(at, comma - at)));
+            at = comma + 1;
+            if (!w.ok) continue;
+            if (!w.dateOnly) toLocal(w, utcOffsetMinutes);
+            if (w.day != ev.start) ev.dates.push_back(w.day);
+          }
+        }
+        if (!ev.dates.empty()) {
+          std::sort(ev.dates.begin(), ev.dates.end());
+          ev.dates.erase(std::unique(ev.dates.begin(), ev.dates.end()), ev.dates.end());
+          ev.repeat = Repeat::Dates;
+        }
+      }
       res.events.push_back(ev);
       return;
     }
@@ -437,6 +466,10 @@ IcsImport parseIcs(const std::string& text, const int utcOffsetMinutes, const Da
     if (rule.repeat != Repeat::None && t.hasDue) {
       t.repeat = rule.repeat;
       t.every = static_cast<uint16_t>(rule.every);
+    }
+    if (const Prop* pr = get("PRIORITY")) {
+      const int p = std::atoi(pr->value.c_str());
+      t.star = p >= 1 && p <= 4;  // iCalendar: 1 is the highest, 1 to 4 count as high
     }
     if (const Prop* from = get("X-DAYBOOK-FROM")) t.from = clipUtf8(trim(unescapeText(from->value)), kMaxFrom);
     const Prop* cat = get("CATEGORIES");
