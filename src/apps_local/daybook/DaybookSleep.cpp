@@ -16,6 +16,7 @@
 #include "../ui/ToyboxFonts.h"
 #include "DaybookCore.h"
 #include "DaybookDraw.h"
+#include "DaybookStore.h"
 
 namespace cal = daybook;
 
@@ -29,11 +30,8 @@ constexpr const char* kSettingsPath = "/.crosspoint/daybook/settings.txt";
 constexpr const char* kDow[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
 constexpr const char* kMon[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
 
-bool readText(const char* path, size_t maxBytes, std::string& out) {
-  out.clear();
-  if (Storage.exists(path)) return Storage.readFileToString(kTag, path, maxBytes, out);
-  const std::string tmp = std::string(path) + ".tmp";
-  return Storage.exists(tmp.c_str()) && Storage.readFileToString(kTag, tmp, maxBytes, out);
+bool readText(const char* path, size_t maxBytes, std::string& out, bool scramble = false) {
+  return cal::store::read(path, maxBytes, out, scramble);
 }
 
 // What the settings file says; the defaults when there is none.
@@ -58,8 +56,8 @@ bool drawAgenda(GfxRenderer& renderer) {
   std::string text;
   std::vector<cal::Event> events;
   std::vector<cal::Task> tasks;
-  if (readText(kEventsPath, cal::kMaxFileBytes, text)) cal::parse(text, events);
-  if (readText(kTasksPath, cal::kMaxTaskFileBytes, text)) cal::parseTasks(text, tasks);
+  if (readText(kEventsPath, cal::kMaxFileBytes, text, true)) cal::parse(text, events);
+  if (readText(kTasksPath, cal::kMaxTaskFileBytes, text, true)) cal::parseTasks(text, tasks);
 
   const bool twelve = SETTINGS.clockFormat == 1;
   cal::Agenda agenda = cal::buildAgenda(events, tasks, today, nowMin, twelve);

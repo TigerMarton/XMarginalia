@@ -25,14 +25,15 @@
 #include "../ui/ToyboxFonts.h"
 #include "DaybookDraw.h"
 #include "DaybookIcs.h"
+#include "DaybookLock.h"
 #include "DaybookPlugin.h"
+#include "DaybookStore.h"
 
 namespace cal = daybook;
 
 namespace {
 
 constexpr const char* kTag = "CAL";
-constexpr const char* kDir = "/.crosspoint/daybook";
 constexpr const char* kEventsPath = "/.crosspoint/daybook/events.txt";
 constexpr const char* kSettingsPath = "/.crosspoint/daybook/settings.txt";
 constexpr const char* kTasksPath = "/.crosspoint/daybook/tasks.txt";
@@ -59,33 +60,14 @@ constexpr int kSmall = toybox::kReadingSmallFontId;
 constexpr int kBold = toybox::kReadingBoldFontId;
 constexpr int kBoldSmall = toybox::kReadingBoldSmallFontId;
 
-// Same two-step as Weather: a write lands beside itself and is renamed, so a
-// power cut leaves the old file, never a half one.
-bool readText(const char* path, size_t maxBytes, std::string& out) {
-  out.clear();
-  if (Storage.exists(path)) return Storage.readFileToString(kTag, path, maxBytes, out);
-  const std::string tmp = std::string(path) + ".tmp";
-  return Storage.exists(tmp.c_str()) && Storage.readFileToString(kTag, tmp, maxBytes, out);
+// Files go through the store: a write lands beside itself and is renamed, and the
+// calendar data is scrambled when the lock is on.
+bool readText(const char* path, size_t maxBytes, std::string& out, bool scramble = false) {
+  return cal::store::read(path, maxBytes, out, scramble);
 }
 
-bool writeText(const char* path, const std::string& text) {
-  Storage.ensureDirectoryExists(kDir);
-  const std::string tmp = std::string(path) + ".tmp";
-  {
-    HalFile file;
-    if (!Storage.openFileForWrite(kTag, tmp.c_str(), file)) return false;
-    if (file.write(text.data(), text.size()) != text.size()) {
-      file.close();
-      Storage.remove(tmp.c_str());
-      return false;
-    }
-    file.flush();
-  }
-  if (!Storage.replaceFile(tmp.c_str(), path)) {
-    if (Storage.exists(path)) Storage.remove(tmp.c_str());
-    return false;
-  }
-  return true;
+bool writeText(const char* path, const std::string& text, bool scramble = false) {
+  return cal::store::write(path, text, scramble);
 }
 
 using daybook::addMonths;
@@ -154,14 +136,22 @@ void DaybookActivity::onEnter() {
   selected_ = today_;
   openMonthOf(today_);
   view_ = home();
+  if (cal::store::locked()) showGate();
   hitsReady_ = false;
   requestUpdate();
+}
+
+void DaybookActivity::showGate() {
+  const int key = cal::store::key();
+  if (key == cal::lock::kNoKey) return;  // the lock file is unreadable: nothing to ask
+  cal::lock::makeGrid(key, cal::store::randomNumber(), gateGrid_);
+  view_ = View::Gate;
 }
 
 void DaybookActivity::loadAll() {
   std::string text;
   events_.clear();
-  if (readText(kEventsPath, cal::kMaxFileBytes, text)) cal::parse(text, events_);
+  if (readText(kEventsPath, cal::kMaxFileBytes, text, true)) cal::parse(text, events_);
   if (readText(kSettingsPath, cal::kMaxSettingsBytes, text)) {
     const cal::Settings s = cal::parseSettings(text);
     firstDay_ = s.firstDay;
@@ -172,18 +162,19 @@ void DaybookActivity::loadAll() {
     agendaSize_ = s.agendaSize;
     tomorrow_ = s.tomorrow;
     agendaBottom_ = s.agendaBottom;
+    nick_ = s.nick;
   }
   tasks_.clear();
   lists_.clear();
-  if (readText(kTasksPath, cal::kMaxTaskFileBytes, text)) cal::parseTasks(text, tasks_);
-  if (readText(kListsPath, cal::kMaxTaskFileBytes, text)) cal::parseLists(text, lists_);
+  if (readText(kTasksPath, cal::kMaxTaskFileBytes, text, true)) cal::parseTasks(text, tasks_);
+  if (readText(kListsPath, cal::kMaxTaskFileBytes, text, true)) cal::parseLists(text, lists_);
   cal::repairLists(lists_, tasks_);  // the default list always exists
   clampList();
 }
 
-bool DaybookActivity::saveEvents() { return writeText(kEventsPath, cal::serialize(events_)); }
-bool DaybookActivity::saveTasks() { return writeText(kTasksPath, cal::serializeTasks(tasks_)); }
-bool DaybookActivity::saveLists() { return writeText(kListsPath, cal::serializeLists(lists_)); }
+bool DaybookActivity::saveEvents() { return writeText(kEventsPath, cal::serialize(events_), true); }
+bool DaybookActivity::saveTasks() { return writeText(kTasksPath, cal::serializeTasks(tasks_), true); }
+bool DaybookActivity::saveLists() { return writeText(kListsPath, cal::serializeLists(lists_), true); }
 
 void DaybookActivity::saveSettings() {
   cal::Settings s;
@@ -195,6 +186,7 @@ void DaybookActivity::saveSettings() {
   s.agendaSize = agendaSize_;
   s.tomorrow = tomorrow_;
   s.agendaBottom = agendaBottom_;
+  s.nick = nick_;
   writeText(kSettingsPath, cal::serializeSettings(s));
 }
 
@@ -227,6 +219,16 @@ void DaybookActivity::openMonthOf(const cal::Day day) {
 }
 
 void DaybookActivity::changed() {
+  // The Undo bar stays on the screen it first showed on; the next screen change drops it.
+  if (trash_.kind == Trash::Kind::None) {
+    trashSeen_ = false;
+  } else if (!trashSeen_) {
+    trashSeen_ = true;
+    trashView_ = view_;
+  } else if (view_ != trashView_) {
+    trash_ = Trash{};
+    trashSeen_ = false;
+  }
   hitsReady_ = false;
   requestUpdate();
 }
@@ -236,6 +238,7 @@ void DaybookActivity::changed() {
 
 void DaybookActivity::back() {
   switch (view_) {
+    case View::Gate:
     case View::Month:
     case View::Week:
     case View::List:
@@ -384,6 +387,8 @@ void DaybookActivity::startDraft(const int index) {
 void DaybookActivity::route(const Act act, const int32_t value) {
   if (act == Act::Nop) return;
   message_.clear();
+  const bool lockWas = lockAsk_;
+  lockAsk_ = false;
   if (act == Act::Save || act == Act::ToggleTask) trash_ = Trash{};  // something new is saved: Undo is gone
   if (routeTodo(act, value)) return;
   switch (act) {
@@ -625,6 +630,38 @@ void DaybookActivity::route(const Act act, const int32_t value) {
     case Act::ImportIcs:
       importIcs();
       break;
+    case Act::GateTap:
+      if (view_ == View::Gate) {
+        if (value == cal::store::key()) {
+          view_ = home();
+        } else {
+          message_ = "Wrong number";
+          cal::lock::makeGrid(cal::store::key(), cal::store::randomNumber(), gateGrid_);
+        }
+      }
+      break;
+    case Act::EditNick:
+      askString("YOUR NAME TAG", nick_, cal::kMaxFrom, [this](const std::string& text) {
+        nick_ = text;
+        saveSettings();
+      });
+      return;
+    case Act::ToggleLock:
+      if (!cal::store::locked()) {
+        askLock();
+        return;
+      }
+      if (!lockWas) {
+        lockAsk_ = true;
+        message_ = "Tap Lock again to turn it off";
+        break;
+      }
+      cal::store::lockOff();
+      if (!(saveEvents() && saveTasks() && saveLists()))
+        message_ = "Card write failed";
+      else
+        message_ = "Lock off";
+      break;
     case Act::ShareItem:
       shareNearby(false);
       return;
@@ -659,6 +696,23 @@ void DaybookActivity::route(const Act act, const int32_t value) {
       return;
   }
   changed();
+}
+
+// Asks for the two digits, turns the lock on, and writes the data again scrambled.
+void DaybookActivity::askLock() {
+  askString("LOCK NUMBER, 2 DIGITS", "", 2, [this](const std::string& text) {
+    int key = 0;
+    if (!cal::lock::parseCode(text, key)) {
+      message_ = "Needs exactly two digits, like 07";
+      return;
+    }
+    if (!cal::store::lockOn(key)) {
+      message_ = "Card write failed";
+      return;
+    }
+    message_ = (saveEvents() && saveTasks() && saveLists()) ? "Lock on. Your number: " + cal::lock::codeText(key)
+                                                            : std::string("Card write failed");
+  });
 }
 
 void DaybookActivity::askString(const char* title, const std::string& current, const size_t limit,
@@ -1000,7 +1054,9 @@ void DaybookActivity::importIcs() {
 }
 
 // Adds what a calendar text holds.
-void DaybookActivity::importText(const std::string& text) {
+void DaybookActivity::importText(const std::string& text, const bool fromOther) {
+  gotEvents_ = gotTasks_ = 0;
+  gotEventAt_ = gotTaskAt_ = -1;
   // The device's offset from UTC, for times a file gives in UTC (a trailing Z).
   const std::time_t now = std::time(nullptr);
   std::tm asUtc{};
@@ -1024,7 +1080,9 @@ void DaybookActivity::importText(const std::string& text) {
     } else {
       cal::Event add = e;
       add.id = cal::nextId(events_);
+      if (fromOther && add.from.empty()) add.from = "other";
       events_.push_back(add);
+      gotEventAt_ = static_cast<int>(events_.size()) - 1;
       ++addedE;
     }
   }
@@ -1044,15 +1102,19 @@ void DaybookActivity::importText(const std::string& text) {
       ++full;
     } else {
       cal::Task add = t;
+      if (fromOther && add.from.empty()) add.from = "other";
       add.id = cal::nextTaskId(tasks_);
       add.list = cal::kMainList;
       for (const cal::TaskList& l : lists_) {  // the list it named, when there is one
         if (!in.categories[i].empty() && lower(l.name) == lower(in.categories[i])) add.list = l.id;
       }
       tasks_.push_back(add);
+      gotTaskAt_ = static_cast<int>(tasks_.size()) - 1;
       ++addedT;
     }
   }
+  gotEvents_ = addedE;
+  gotTasks_ = addedT;
   const bool a = addedE == 0 || saveEvents();
   const bool b = addedT == 0 || saveTasks();
   message_ = (a && b) ? "Added " + std::to_string(addedE) + " events, " + std::to_string(addedT) + " tasks"
@@ -1077,15 +1139,26 @@ void DaybookActivity::shareNearby(const bool everything) {
   size_t n = 0;
   const auto put = [&](const std::string& piece) { ok = ok && file.write(piece.data(), piece.size()) == piece.size(); };
   put(cal::icsHeader());
+  const auto tagged = [&](const std::string& from) { return from.empty() ? nick_ : from; };
   if (everything) {
-    for (const cal::Event& ev : events_) put(cal::icsEvent(ev, today_));
-    for (const cal::Task& t : tasks_) put(cal::icsTask(t, lists_, today_));
+    for (cal::Event ev : events_) {
+      ev.from = tagged(ev.from);
+      put(cal::icsEvent(ev, today_));
+    }
+    for (cal::Task t : tasks_) {
+      t.from = tagged(t.from);
+      put(cal::icsTask(t, lists_, today_));
+    }
     n = events_.size() + tasks_.size();
   } else if (view_ == View::Detail && detailIndex_ >= 0 && detailIndex_ < static_cast<int>(events_.size())) {
-    put(cal::icsEvent(events_[static_cast<size_t>(detailIndex_)], today_));
+    cal::Event ev = events_[static_cast<size_t>(detailIndex_)];
+    ev.from = tagged(ev.from);
+    put(cal::icsEvent(ev, today_));
     n = 1;
   } else if (view_ == View::TaskDetail && taskShown_ >= 0 && taskShown_ < static_cast<int>(tasks_.size())) {
-    put(cal::icsTask(tasks_[static_cast<size_t>(taskShown_)], lists_, today_));
+    cal::Task t = tasks_[static_cast<size_t>(taskShown_)];
+    t.from = tagged(t.from);
+    put(cal::icsTask(t, lists_, today_));
     n = 1;
   }
   put(cal::icsFooter());
@@ -1122,11 +1195,27 @@ void DaybookActivity::receiveNearby() {
     changed();
     return;
   }
+#ifdef NEARBY_OFFER_READ_OPTION
+  receiver->setOfferRead(false);  // a calendar file is not a book: no "Read now"
+#endif
   startActivityForResult(std::move(receiver), [this](const ActivityResult&) {
     std::string text;
     if (Storage.exists(kSharePath) && readText(kSharePath, kMaxIcsBytes, text) && !text.empty()) {
       refreshToday();
-      importText(text);
+      importText(text, true);
+      // One thing arrived: show it like any event or task, not as a count.
+      if (gotEvents_ == 1 && gotTasks_ == 0 && gotEventAt_ >= 0) {
+        detailFrom_ = View::Settings;
+        detailIndex_ = gotEventAt_;
+        confirmDelete_ = false;
+        view_ = View::Detail;
+        message_.clear();
+      } else if (gotTasks_ == 1 && gotEvents_ == 0 && gotTaskAt_ >= 0) {
+        taskFrom_ = View::Settings;
+        taskShown_ = gotTaskAt_;
+        view_ = View::TaskDetail;
+        message_.clear();
+      }
     }
     Storage.remove(kSharePath);
     changed();
@@ -1143,10 +1232,30 @@ void DaybookActivity::addHit(const int x, const int y, const int w, const int h,
 
 void DaybookActivity::textBox(const int fontId, const int x, const int y, const int w, const int h,
                               const std::string& text, const bool center, const bool black) const {
-  const std::string shown = renderer.truncatedText(fontId, cal::foldForDisplay(text).c_str(), std::max(w - 8, 8));
-  const int lh = renderer.getLineHeight(fontId);
-  const int tx = center ? x + (w - renderer.getTextWidth(fontId, shown.c_str())) / 2 : x + 4;
-  renderer.drawText(fontId, tx, y + (h - lh) / 2, shown.c_str(), black);
+  const std::string folded = cal::foldForDisplay(text);
+  const int room = std::max(w - 8, 8);
+  int font = fontId;
+  if (renderer.getTextWidth(font, folded.c_str()) > room) {
+    // Too long: a smaller font, on as many lines as the box is tall (cut with "..." past that).
+    font = fontId == kBold ? kBoldSmall : (fontId == kBody ? kSmall : fontId);
+    const int lh = renderer.getLineHeight(font);
+    const int lines = std::max(1, (h + 2) / (lh + 2));
+    if (lines >= 2 && renderer.getTextWidth(font, folded.c_str()) > room) {
+      const std::vector<std::string> wrapped = renderer.wrappedText(font, folded.c_str(), room, lines);
+      const int total = static_cast<int>(wrapped.size()) * lh + (static_cast<int>(wrapped.size()) - 1) * 2;
+      int ty = y + (h - total) / 2;
+      for (const std::string& line : wrapped) {
+        const int tx = center ? x + (w - renderer.getTextWidth(font, line.c_str())) / 2 : x + 4;
+        renderer.drawText(font, tx, ty, line.c_str(), black);
+        ty += lh + 2;
+      }
+      return;
+    }
+  }
+  const std::string shown = renderer.truncatedText(font, folded.c_str(), room);
+  const int lh = renderer.getLineHeight(font);
+  const int tx = center ? x + (w - renderer.getTextWidth(font, shown.c_str())) / 2 : x + 4;
+  renderer.drawText(font, tx, y + (h - lh) / 2, shown.c_str(), black);
 }
 
 void DaybookActivity::rbox(const int x, const int y, const int w, const int h, const int thickness,
@@ -1588,7 +1697,22 @@ void DaybookActivity::drawList() {
   const int hdrH = renderer.getLineHeight(kBoldSmall) + 12;
   const int monthH = renderer.getLineHeight(kBoldSmall) + 18;
   const int evH = renderer.getLineHeight(kBold) + 16;
+  const int evH2 = std::max(evH, 2 * renderer.getLineHeight(kBoldSmall) + 22);  // a title on two lines
   const int pagerH = renderer.getLineHeight(kBoldSmall) + 18;
+  const int lw = renderer.getTextWidth(kSmall, twelveHour() ? "12:00 PM-12:00 PM" : "00:00-00:00") + 12;
+  // What a row says in its corner, and how tall it is.
+  const auto cornerOf = [&](const Entry& e) {
+    return e.kind == 0 ? "due " + shortDate(tasks_[e.idx].due) + " - " + listName(tasks_[e.idx].list)
+                       : listName(tasks_[e.idx].list);
+  };
+  const auto itemH = [&](const Entry& e) {
+    if (e.kind == 1) {
+      const cal::Event& ev = events_[occ[e.idx].event];
+      const int room = sw - 2 * kM - 4 - lw - 8 - tagWidth(ev.from);
+      return fitTitle(ev.title, room, true).lines.size() > 1 ? evH2 : evH;
+    }
+    return taskLines(e.idx, "", cornerOf(e)) > 1 ? evH2 : evH;
+  };
   const auto monthKey = [](const cal::Day d) {
     const cal::Date c = cal::civilFromDays(d);
     return c.y * 12 + c.m;
@@ -1606,13 +1730,13 @@ void DaybookActivity::drawList() {
       bool lateHead = e.group == 0 && lastGroup != 0;
       bool monthHead = e.group == 1 && monthKey(e.day) != lastMonth;
       bool dayHead = e.group == 1 && (monthHead || e.day != lastDay);
-      int need = (lateHead ? hdrH : 0) + (monthHead ? monthH : 0) + (dayHead ? hdrH : 0) + evH;
+      int need = (lateHead ? hdrH : 0) + (monthHead ? monthH : 0) + (dayHead ? hdrH : 0) + itemH(e);
       if (used > 0 && used + need > avail) {  // a new page repeats the heading it continues under
         pageStart.push_back(rows.size());
         used = 0;
         lateHead = e.group == 0;
         dayHead = e.group == 1;
-        need = (lateHead ? hdrH : 0) + (monthHead ? monthH : 0) + (dayHead ? hdrH : 0) + evH;
+        need = (lateHead ? hdrH : 0) + (monthHead ? monthH : 0) + (dayHead ? hdrH : 0) + itemH(e);
       }
       if (lateHead) rows.push_back(Row{kLateHead, e.day, i});
       if (monthHead) rows.push_back(Row{kMonthHead, e.day, i});
@@ -1637,7 +1761,6 @@ void DaybookActivity::drawList() {
 
   const size_t from = pageStart[static_cast<size_t>(page_)];
   const size_t to = page_ + 1 < pages_ ? pageStart[static_cast<size_t>(page_ + 1)] : rows.size();
-  const int lw = renderer.getTextWidth(kSmall, twelveHour() ? "12:00 PM-12:00 PM" : "00:00-00:00") + 12;
   int y = y0;
   for (size_t r = from; r < to; ++r) {
     const Row& row = rows[r];
@@ -1659,20 +1782,30 @@ void DaybookActivity::drawList() {
       y += hdrH;
     } else {
       const Entry& e = entries[row.entry];
+      const int ih = itemH(e);
       if (e.kind == 0) {  // a late task, inverted
-        taskRow(y, evH - 4, e.idx, true, false, "",
-                "due " + shortDate(tasks_[e.idx].due) + " - " + listName(tasks_[e.idx].list));
+        taskRow(y, ih - 4, e.idx, true, false, "", cornerOf(e));
       } else if (e.kind == 2) {
-        taskRow(y, evH - 4, e.idx, false, false, "", listName(tasks_[e.idx].list));
+        taskRow(y, ih - 4, e.idx, false, false, "", cornerOf(e));
       } else {
         const cal::Occurrence& o = occ[e.idx];
         const cal::Event& ev = events_[o.event];
-        rbox(kM, y, sw - 2 * kM, evH - 4);
-        textBox(kSmall, kM + 4, y, lw, evH - 4, shortWhen(ev, o, twelveHour()), false);
-        textBox(kBold, kM + 4 + lw, y, sw - 2 * kM - 4 - lw, evH - 4, ev.title, false);
-        addHit(kM, y, sw - 2 * kM, evH - 4, Act::OpenEvent, static_cast<int32_t>(o.event));
+        const int bh = ih - 4;
+        rbox(kM, y, sw - 2 * kM, bh);
+        textBox(kSmall, kM + 4, y, lw, bh, shortWhen(ev, o, twelveHour()), false);
+        const int room = sw - 2 * kM - 4 - lw - 8 - tagWidth(ev.from);
+        const TitleFit fit = fitTitle(ev.title, room, true);
+        const int fh = renderer.getLineHeight(fit.font);
+        const int total = static_cast<int>(fit.lines.size()) * fh + (static_cast<int>(fit.lines.size()) - 1) * 2;
+        int ty = y + (bh - total) / 2;
+        for (const std::string& line : fit.lines) {
+          renderer.drawText(fit.font, kM + 8 + lw, ty, line.c_str(), true);
+          ty += fh + 2;
+        }
+        drawTag(sw - kM - 8, y + 2, ev.from, true);
+        addHit(kM, y, sw - 2 * kM, bh, Act::OpenEvent, static_cast<int32_t>(o.event));
       }
-      y += evH;
+      y += ih;
     }
   }
 
@@ -1692,34 +1825,69 @@ void DaybookActivity::drawDay() {
   const size_t total = occ.size() + due.size();
 
   const int rowH = renderer.getLineHeight(kSmall) + renderer.getLineHeight(kBold) + 22;
+  // A title too long for one line goes on two, smaller; those rows are taller.
+  const int rowH2 = std::max(rowH, renderer.getLineHeight(kSmall) + 2 * renderer.getLineHeight(kBoldSmall) + 28);
   const int bh = renderer.getLineHeight(kBold) + 26;
   const int listBottom = sh - bh - kM - 8;
   const int pagerH = renderer.getLineHeight(kBoldSmall) + 18;
-  int perPage = std::max(1, (listBottom - y) / rowH);
-  if (static_cast<int>(total) > perPage) perPage = std::max(1, (listBottom - pagerH - 6 - y) / rowH);
-  pages_ = std::max(1, (static_cast<int>(total) + perPage - 1) / perPage);
+  std::vector<int> heights(total, rowH);
+  for (size_t idx = 0; idx < total; ++idx) {
+    if (idx >= occ.size()) {
+      const size_t ti = due[idx - occ.size()];
+      const cal::Task& t = tasks_[ti];
+      if (taskLines(ti, t.done ? doneLabel(t) : "Task", listName(t.list), true) > 1) heights[idx] = rowH2;
+    } else if (fitTitle(events_[occ[idx].event].title, sw - 2 * kM - 8, true).lines.size() > 1) {
+      heights[idx] = rowH2;
+    }
+  }
+  const auto pack = [&](const int room) {
+    std::vector<size_t> starts{0};
+    int used = 0;
+    for (size_t k = 0; k < total; ++k) {
+      if (used > 0 && used + heights[k] > room) {
+        starts.push_back(k);
+        used = 0;
+      }
+      used += heights[k];
+    }
+    return starts;
+  };
+  std::vector<size_t> starts = pack(listBottom - y);
+  if (starts.size() > 1) starts = pack(listBottom - pagerH - 6 - y);
+  pages_ = static_cast<int>(starts.size());
   page_ = std::clamp(page_, 0, pages_ - 1);
 
   if (total == 0) {
     textBox(kBody, 0, y + 20, sw, rowH, "Nothing planned", true);
   }
-  for (int i = 0; i < perPage; ++i) {
-    const size_t idx = static_cast<size_t>(page_ * perPage + i);
-    if (idx >= total) break;
-    const int ry = y + i * rowH;
-    if (idx >= occ.size()) {  // a to-do due this day
+  const size_t from = starts[static_cast<size_t>(page_)];
+  const size_t to = static_cast<size_t>(page_ + 1) < starts.size() ? starts[static_cast<size_t>(page_) + 1] : total;
+  int ry = y;
+  for (size_t idx = from; idx < to; ++idx) {
+    const int hh = heights[idx];
+    if (idx >= occ.size()) {  // a task due this day
       const cal::Task& t = tasks_[due[idx - occ.size()]];
-      taskRow(ry, rowH - 6, due[idx - occ.size()], false, true, t.done ? doneLabel(t) : "Task", listName(t.list));
+      taskRow(ry, hh - 6, due[idx - occ.size()], false, true, t.done ? doneLabel(t) : "Task", listName(t.list));
+      ry += hh;
       continue;
     }
     const cal::Event& ev = events_[occ[idx].event];
-    rbox(kM, ry, sw - 2 * kM, rowH - 6);
+    rbox(kM, ry, sw - 2 * kM, hh - 6);
     std::string line1 = whenLabel(ev, occ[idx], selected_);
     if (!ev.location.empty()) line1 += "   @ " + ev.location;
-    textBox(kSmall, kM, ry + 4, sw - 2 * kM, renderer.getLineHeight(kSmall) + 4, line1, false);
-    textBox(kBold, kM, ry + 6 + renderer.getLineHeight(kSmall), sw - 2 * kM, renderer.getLineHeight(kBold) + 8,
-            ev.title, false);
-    addHit(kM, ry, sw - 2 * kM, rowH - 6, Act::OpenEvent, static_cast<int32_t>(occ[idx].event));
+    const int tw = tagWidth(ev.from);
+    textBox(kSmall, kM, ry + 4, sw - 2 * kM - tw, renderer.getLineHeight(kSmall) + 4, line1, false);
+    drawTag(sw - kM - 8, ry + 6, ev.from, true);
+    const TitleFit fit = fitTitle(ev.title, sw - 2 * kM - 8, true);
+    const int fh = renderer.getLineHeight(fit.font);
+    int ty = ry + 6 + renderer.getLineHeight(kSmall);
+    if (fit.lines.size() == 1) ty += (hh - 6 - 8 - renderer.getLineHeight(kSmall) - fh) / 2;
+    for (const std::string& line : fit.lines) {
+      renderer.drawText(fit.font, kM + 4, ty, line.c_str(), true);
+      ty += fh + 2;
+    }
+    addHit(kM, ry, sw - 2 * kM, hh - 6, Act::OpenEvent, static_cast<int32_t>(occ[idx].event));
+    ry += hh;
   }
 
   const char* labels[2] = {"+ Event", "+ Task"};
@@ -1755,6 +1923,7 @@ void DaybookActivity::drawDetail() {
     }
     y += 8;
   };
+  if (!ev.from.empty()) put("Shared by #" + ev.from);
   if (ev.end > ev.start) put("Until " + dayTitle(ev.end));
   if (ev.allDay) {
     put("All day");
@@ -1986,6 +2155,10 @@ void DaybookActivity::drawSettings() {
     Act act;
   };
   const Row rows[] = {
+      {"Receive from nearby", "Adds what is not here yet", Act::ReceiveNearby},
+      {"Send everything nearby", "Both devices need Daybook", Act::ShareAll},
+      {"Your name tag", nick_.empty() ? "Not set" : "#" + nick_, Act::EditNick},
+      {"Lock with a 2-digit number", cal::store::locked() ? "On (tap to turn off)" : "Off", Act::ToggleLock},
       {"First day of week", firstDay_ == 1 ? "Monday" : (firstDay_ == 0 ? "Sunday" : "Saturday"), Act::SetFirstDay},
       {"Week numbers", weekNums_ ? "On" : "Off", Act::ToggleWeek},
       {"Agenda on the sleep screen", agenda_ ? "On" : "Off", Act::ToggleAgenda},
@@ -2000,8 +2173,6 @@ void DaybookActivity::drawSettings() {
        Act::InstallPlugin},
       {"Export calendar to the card (.ics)", "/daybook/daybook.ics", Act::ExportIcs},
       {"Import calendar from the card (.ics)", "/daybook/import.ics", Act::ImportIcs},
-      {"Send everything to a nearby device", "Both devices need Daybook", Act::ShareAll},
-      {"Receive from a nearby device", "Adds what is not here yet", Act::ReceiveNearby},
   };
   const int nRows = static_cast<int>(sizeof rows / sizeof rows[0]);
   // The note under the rows takes two row slots. Whatever does not fit goes on
@@ -2157,6 +2328,25 @@ void DaybookActivity::drawSearch() {
   drawScrollbar(y, sh - kM - (pages_ > 1 ? pagerH + 6 : 0));
 }
 
+// The lock screen: 25 two-digit numbers; the right one gets in.
+void DaybookActivity::drawGate() {
+  const int sw = renderer.getScreenWidth();
+  const int sh = renderer.getScreenHeight();
+  int y = drawHeader("Locked", "");
+  const int lh = renderer.getLineHeight(kSmall);
+  const std::string note = message_.empty() ? "Tap your number" : message_;
+  textBox(kBoldSmall, 0, y, sw, lh + 10, note, true);
+  y += lh + 16;
+  const int gap = 6;
+  const int cw = (sw - 2 * kM - 4 * gap) / 5;
+  const int ch = std::min(cw + 10, (sh - y - kM - 4 * gap) / 5);
+  for (int i = 0; i < 25; ++i) {
+    const int x = kM + (i % 5) * (cw + gap);
+    const int yy = y + (i / 5) * (ch + gap);
+    button(x, yy, cw, ch, cal::lock::codeText(gateGrid_[i]).c_str(), Act::GateTap, gateGrid_[i], false, kBold);
+  }
+}
+
 // "Deleted: Dentist  [Undo]": a bar over the bottom of the screen after a
 // delete, until something else is saved.
 void DaybookActivity::drawUndo() {
@@ -2242,6 +2432,9 @@ void DaybookActivity::render(RenderLock&&) {
       break;
     case View::DatePick:
       drawDatePick();
+      break;
+    case View::Gate:
+      drawGate();
       break;
   }
   drawUndo();

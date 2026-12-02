@@ -5,6 +5,7 @@
 
 #include "../../src/apps_local/daybook/DaybookCore.h"
 #include "../../src/apps_local/daybook/DaybookIcs.h"
+#include "../../src/apps_local/daybook/DaybookLock.h"
 
 using namespace daybook;
 
@@ -833,6 +834,99 @@ int main() {
     longTitle += "\nDTSTART;VALUE=DATE:20261201\nEND:VEVENT\n";
     IcsImport lt = parseIcs(longTitle, 0, 0);
     CHECK(lt.events.size() == 1 && lt.events[0].title.size() <= kMaxTitle && lt.events[0].title.size() % 2 == 0);
+  }
+
+  // --- name tags, nick, lock
+  {
+    Event e;
+    e.id = 1;
+    e.title = "Lunch";
+    e.start = e.end = D(2026, 12, 3);
+    e.from = "Anna";
+    Event plain = e;
+    plain.id = 2;
+    plain.from.clear();
+    std::vector<Event> back;
+    CHECK(parse(serialize({e, plain}), back) == 2 && back[0].from == "Anna" && back[1].from.empty());
+    CHECK(serialize({plain}).find("Anna") == std::string::npos);
+    Task t;
+    t.id = 1;
+    t.title = "Call";
+    t.created = D(2026, 12, 1);
+    t.from = "Bob";
+    Task t2 = t;
+    t2.id = 2;
+    t2.from.clear();
+    t2.repeat = Repeat::Weekly;
+    t2.hasDue = true;
+    t2.due = D(2026, 12, 9);
+    std::vector<Task> tb;
+    CHECK(parseTasks(serializeTasks({t, t2}), tb) == 2 && tb[0].from == "Bob" && tb[1].from.empty() &&
+          tb[1].repeat == Repeat::Weekly);
+    Task t3 = t;
+    t3.done = true;
+    t3.doneOn = D(2026, 12, 2);
+    t3.doneMin = 600;
+    CHECK(parseTasks(serializeTasks({t3}), tb) == 1 && tb[0].from == "Bob" && tb[0].doneMin == 600);
+    // long tags are cut
+    e.from = "ABCDEFGHIJK";
+    CHECK(parse(serialize({e}), back) == 1 && back[0].from.size() == kMaxFrom);
+    // ics
+    std::string cal = icsHeader() + icsEvent(e, D(2026, 12, 1)) + icsTask(t, {}, D(2026, 12, 1)) + icsFooter();
+    CHECK(cal.find("X-DAYBOOK-FROM:Bob") != std::string::npos);
+    IcsImport im = parseIcs(cal, 0, D(2026, 12, 1));
+    CHECK(im.events.size() == 1 && im.events[0].from == "ABCDEFG" && im.tasks.size() == 1 && im.tasks[0].from == "Bob");
+    CHECK(parseIcs(icsHeader() + icsEvent(plain, D(2026, 12, 1)) + icsFooter(), 0, 0).events[0].from.empty());
+    // settings
+    Settings s;
+    s.nick = "Martin";
+    CHECK(parseSettings(serializeSettings(s)).nick == "Martin" &&
+          parseSettings(serializeSettings(Settings{})).nick.empty());
+    CHECK(parseSettings("first=1\nnick=Toolongnickname\n").nick.size() == kMaxFrom);
+
+    // lock
+    namespace lk = lock;
+    const std::string text = "V1\nE\t1\tHello \xc5\x91\n";
+    for (int key : {0, 7, 42, 99}) {
+      const std::string sealed = lk::seal(text, key, 0xDEADBEEFu);
+      std::string out;
+      CHECK(lk::isSealed(sealed) && sealed.find("Hello") == std::string::npos && lk::open(sealed, key, out) &&
+            out == text);
+      CHECK(!lk::open(sealed, (key + 1) % 100, out) && out.empty());
+      CHECK(lk::findKey(lk::makeVerifier(key, 12345u + key)) == key);
+    }
+    CHECK(lk::seal(text, 5, 1) != lk::seal(text, 5, 2));  // a new nonce, a different file
+    std::string o2;
+    CHECK(!lk::open("V1\nplain", 5, o2) && !lk::open("DBX1 zz", 5, o2) && lk::findKey("garbage") == lk::kNoKey);
+    CHECK(lk::seal("Hello \xC3\xA9\n", 42, 0x1234abcdu) ==
+          "DBX1 1234abcd 3d81\n2f17b1df7f5ed9d420");  // same bytes as the web page's JS
+    CHECK(lk::open(lk::seal("", 3, 9), 3, o2) && o2.empty());
+    std::string tampered = lk::seal(text, 5, 1);
+    tampered.back() = tampered.back() == '0' ? '1' : '0';
+    CHECK(!lk::open(tampered, 5, o2));
+    int key = 0;
+    CHECK(lk::parseCode("07", key) && key == 7 && lk::parseCode("99", key) && key == 99 && !lk::parseCode("7", key) &&
+          !lk::parseCode("100", key) && !lk::parseCode("a1", key) && lk::codeText(7) == "07");
+    bool moved = false;
+    int prev[lk::kGridCells] = {};
+    for (uint32_t seed = 1; seed <= 300; ++seed) {
+      int grid[lk::kGridCells];
+      const int want = static_cast<int>(seed % 100);
+      lk::makeGrid(want, seed * 2654435761u + 17, grid);
+      int seen[100] = {};
+      int hits = 0;
+      bool ok = true;
+      for (int v : grid) {
+        ok = ok && v >= 0 && v < 100 && ++seen[v] == 1;
+        hits += v == want;
+      }
+      CHECK(ok && hits == 1);
+      if (seed > 1) {
+        for (int i = 0; i < lk::kGridCells; ++i) moved = moved || grid[i] != prev[i];
+      }
+      for (int i = 0; i < lk::kGridCells; ++i) prev[i] = grid[i];
+    }
+    CHECK(moved);
   }
 
   std::printf("%d checks, %d failed\n", g_checks, g_fail);

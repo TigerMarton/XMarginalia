@@ -265,6 +265,11 @@ std::string icsEvent(const Event& ev, const Day today) {
     putLine(out, s);
   }
   putRule(out, ev.repeat, ev.every, ev.hasUntil, ev.until);
+  if (!ev.from.empty()) {
+    s = "X-DAYBOOK-FROM:";
+    putText(s, ev.from);
+    putLine(out, s);
+  }
   putLine(out, "END:VEVENT");
   return out;
 }
@@ -299,6 +304,11 @@ std::string icsTask(const Task& t, const std::vector<TaskList>& lists, const Day
     }
   }
   if (t.hasDue) putRule(out, t.repeat, t.every, false, 0);
+  if (!t.from.empty()) {
+    s = "X-DAYBOOK-FROM:";
+    putText(s, t.from);
+    putLine(out, s);
+  }
   putLine(out, "END:VTODO");
   return out;
 }
@@ -374,6 +384,7 @@ IcsImport parseIcs(const std::string& text, const int utcOffsetMinutes, const Da
           if (ev.end == ev.start && ev.endMin <= ev.startMin) ev.endMin = 0;  // no usable end
         }
       }
+      if (const Prop* from = get("X-DAYBOOK-FROM")) ev.from = clipUtf8(trim(unescapeText(from->value)), kMaxFrom);
       if (rule.repeat != Repeat::None) {
         ev.repeat = rule.repeat;
         ev.every = static_cast<uint16_t>(rule.every);
@@ -427,6 +438,7 @@ IcsImport parseIcs(const std::string& text, const int utcOffsetMinutes, const Da
       t.repeat = rule.repeat;
       t.every = static_cast<uint16_t>(rule.every);
     }
+    if (const Prop* from = get("X-DAYBOOK-FROM")) t.from = clipUtf8(trim(unescapeText(from->value)), kMaxFrom);
     const Prop* cat = get("CATEGORIES");
     std::string c = cat ? unescapeText(cat->value) : std::string();
     const size_t comma = cat ? cat->value.find(',') : std::string::npos;  // first category only

@@ -328,23 +328,45 @@ void DaybookActivity::drawCheck(const int x, const int y, const int size, const 
   renderer.drawLine(x2, y2, x3, y3, 3, black);
 }
 
-// The width the title may use in a list row, beside the check box and the small
-// text (a due date) on the right.
-static int titleRoom(GfxRenderer& renderer, const std::string& small) {
+DaybookActivity::TitleFit DaybookActivity::fitTitle(const std::string& raw, const int room, const bool allowTwo) const {
+  const std::string title = cal::foldForDisplay(raw);
+  if (renderer.getTextWidth(kBold, title.c_str()) <= room) return TitleFit{kBold, {title}};
+  if (!allowTwo) return TitleFit{kBoldSmall, {renderer.truncatedText(kBoldSmall, title.c_str(), room)}};
+  return TitleFit{kBoldSmall, renderer.wrappedText(kBoldSmall, title.c_str(), room, 2)};
+}
+
+int DaybookActivity::tagWidth(const std::string& from) const {
+  return from.empty() ? 0 : renderer.getTextWidth(kSmall, ("#" + from).c_str()) + 10;
+}
+
+// "#name" small, against the right edge, for what another reader shared.
+void DaybookActivity::drawTag(const int right, const int y, const std::string& from, const bool ink) const {
+  if (from.empty()) return;
+  const std::string tag = "#" + from;
+  renderer.drawText(kSmall, right - renderer.getTextWidth(kSmall, tag.c_str()), y, tag.c_str(), ink);
+}
+
+// The width a task's title may use in its row: beside the check box, and clear of
+// whatever sits on the right (a date, the list's name, the name tag).
+int DaybookActivity::taskRoom(const cal::Task& t, const std::string& small, const std::string& corner,
+                              const bool twoLine) const {
   const int sw = renderer.getScreenWidth();
   const int right = kM + (sw - 2 * kM) - 8;
   const int tx = kM + 10 + 32 + 12;
-  const int rw = small.empty() ? 0 : renderer.getTextWidth(kSmall, small.c_str()) + 12;
-  return std::max(right - tx - rw, 16);
+  const int rw = (twoLine || small.empty()) ? 0 : renderer.getTextWidth(kSmall, small.c_str()) + 12;
+  const std::string cornerText = corner.empty() ? corner : renderer.truncatedText(kSmall, corner.c_str(), 200);
+  const int cw = cornerText.empty() ? 0 : renderer.getTextWidth(kSmall, cornerText.c_str()) + 8;
+  return std::max(right - tx - std::max({rw, cw, tagWidth(t.from)}), 16);
 }
 
-int DaybookActivity::taskLines(const size_t index, const std::string& small) const {
-  const std::string title = cal::foldForDisplay(tasks_[index].title);
-  return renderer.getTextWidth(kBold, title.c_str()) <= titleRoom(renderer, small) ? 1 : 2;
+int DaybookActivity::taskLines(const size_t index, const std::string& small, const std::string& corner,
+                               const bool twoLine) const {
+  const cal::Task& t = tasks_[index];
+  return static_cast<int>(fitTitle(t.title, taskRoom(t, small, corner, twoLine), true).lines.size());
 }
 
 void DaybookActivity::taskRow(const int y, const int h, const size_t index, const bool inverted, const bool twoLine,
-                              const std::string& small, const std::string& corner, const int lines) {
+                              const std::string& small, const std::string& corner) {
   const cal::Task& t = tasks_[index];
   const int sw = renderer.getScreenWidth();
   const int w = sw - 2 * kM;
@@ -358,44 +380,50 @@ void DaybookActivity::taskRow(const int y, const int h, const size_t index, cons
   drawCheck(kM + 10, y + (h - bs) / 2, bs, t.done, ink);
   const int tx = kM + 10 + bs + 12;
   const int right = kM + w - 8;
-  const std::string title = cal::foldForDisplay(t.title);
   const int lhB = renderer.getLineHeight(kBold);
   const int lhS = renderer.getLineHeight(kSmall);
-  // The list this to-do belongs to: small, in a little box in the bottom right corner, and the title yields to it.
+  const int lhBS = renderer.getLineHeight(kBoldSmall);
+  // The list this task belongs to: small, in a little box in the bottom right corner, and the title yields to it.
   const std::string cornerText = corner.empty() ? corner : renderer.truncatedText(kSmall, corner.c_str(), 200);
   const int cw = cornerText.empty() ? 0 : renderer.getTextWidth(kSmall, cornerText.c_str()) + 8;
+  const int tw = tagWidth(t.from);
+  const int room = taskRoom(t, small, corner, twoLine);
+  const int top = twoLine ? y + 6 + lhS : y;          // where the title's space begins
+  const int avail = twoLine ? h - (6 + lhS) - 4 : h;  // and how tall it is
+  const bool allowTwo = avail >= 2 * lhBS + 8 - (twoLine ? 6 : 0);
+  const TitleFit fit = fitTitle(t.title, room, allowTwo);
+  const int fh = renderer.getLineHeight(fit.font);
+  const int total = static_cast<int>(fit.lines.size()) * fh + (static_cast<int>(fit.lines.size()) - 1) * 2;
+  int ty = twoLine ? top : top + (avail - total) / 2;
+  for (const std::string& line : fit.lines) {
+    renderer.drawText(fit.font, tx, ty, line.c_str(), ink);
+    if (t.done)
+      renderer.drawLine(tx, ty + fh / 2, tx + renderer.getTextWidth(fit.font, line.c_str()), ty + fh / 2, 2, ink);
+    ty += fh + 2;
+  }
+  (void)lhB;
+  // Small text: above the title when twoLine, else on the right. A name tag takes the
+  // top right corner; the small text then drops to the bottom right when the row is
+  // tall enough for both, and otherwise shares the line with the tag.
+  const bool stacked = tw > 0 && h >= 2 * lhS + 6;
   if (twoLine) {
-    textBox(kSmall, tx - 4, y + 4, right - tx, lhS + 4, small, false, ink);
-    const std::string shown = renderer.truncatedText(kBold, title.c_str(), right - tx - cw);
-    const int ty = y + 6 + lhS;
-    renderer.drawText(kBold, tx, ty, shown.c_str(), ink);
-    if (t.done) {
-      const int sy = ty + lhB / 2;
-      renderer.drawLine(tx, sy, tx + renderer.getTextWidth(kBold, shown.c_str()), sy, 2, ink);
-    }
-  } else {
+    textBox(kSmall, tx - 4, y + 4, right - tx - tw, lhS + 4, small, false, ink);
+    drawTag(right, y + 4, t.from, ink);
+  } else if (tw > 0) {
     const int rw = small.empty() ? 0 : renderer.getTextWidth(kSmall, small.c_str()) + 12;
-    const int room = std::max(right - tx - std::max(rw, cw), 16);
-    if (lines >= 2) {  // a long title takes two lines; what still does not fit is cut with "..."
-      const auto wrapped = renderer.wrappedText(kBold, title.c_str(), room, 2);
-      const int total = static_cast<int>(wrapped.size()) * lhB + (static_cast<int>(wrapped.size()) - 1) * 2;
-      int ty = y + (h - total) / 2;
-      for (const std::string& line : wrapped) {
-        renderer.drawText(kBold, tx, ty, line.c_str(), ink);
-        if (t.done)
-          renderer.drawLine(tx, ty + lhB / 2, tx + renderer.getTextWidth(kBold, line.c_str()), ty + lhB / 2, 2, ink);
-        ty += lhB + 2;
-      }
+    if (stacked) {
+      drawTag(right, y + 2, t.from, ink);
+      if (rw > 0) renderer.drawText(kSmall, right - rw + 6, y + h - lhS - 3, small.c_str(), ink);
+    } else if (cw > 0 || rw > 0) {  // short row: the tag sits beside the small text, not over it
+      const int at = cw > 0 ? right - cw - 6 : right - rw + 6;
+      drawTag(at, y + (h - lhS) / 2, t.from, ink);
+      if (rw > 0 && cw == 0) renderer.drawText(kSmall, right - rw + 6, y + (h - lhS) / 2, small.c_str(), ink);
     } else {
-      const std::string shown = renderer.truncatedText(kBold, title.c_str(), room);
-      const int ty = y + (h - lhB) / 2;
-      renderer.drawText(kBold, tx, ty, shown.c_str(), ink);
-      if (t.done) {
-        const int sy = ty + lhB / 2;
-        renderer.drawLine(tx, sy, tx + renderer.getTextWidth(kBold, shown.c_str()), sy, 2, ink);
-      }
+      drawTag(right, y + (h - lhS) / 2, t.from, ink);
     }
-    if (rw > 0) renderer.drawText(kSmall, right - rw + 6, y + (h - lhS) / 2, small.c_str(), ink);
+  } else if (!small.empty()) {
+    const int rw = renderer.getTextWidth(kSmall, small.c_str()) + 12;
+    renderer.drawText(kSmall, right - rw + 6, y + (h - lhS) / 2, small.c_str(), ink);
   }
   if (cw > 0) {  // a box with small round corners says the list's name can be touched
     renderer.drawRoundedRect(right - cw, y + h - lhS - 7, cw, lhS + 4, 1, 4, ink);
@@ -449,7 +477,7 @@ void DaybookActivity::drawTodo() {
     } else if (t.hasDue) {
       smalls[k] = (cal::isOverdue(t, today_) ? "due " : "") + shortDate(t.due);
     }
-    heights[k] = taskLines(ix[k], smalls[k]) >= 2 ? rowH + lhB + 2 : rowH;
+    heights[k] = taskLines(ix[k], smalls[k]) >= 2 ? std::max(rowH, 2 * renderer.getLineHeight(kBoldSmall) + 24) : rowH;
   }
   const auto pack = [&](const int room) {
     std::vector<size_t> starts{0};
@@ -474,7 +502,7 @@ void DaybookActivity::drawTodo() {
   int ry = y;
   for (size_t k = from; k < to; ++k) {
     const bool late = cal::isOverdue(tasks_[ix[k]], today_);
-    taskRow(ry, heights[k] - 4, ix[k], late, false, smalls[k], "", heights[k] > rowH ? 2 : 1);
+    taskRow(ry, heights[k] - 4, ix[k], late, false, smalls[k], "");
     ry += heights[k];
   }
   if (pages_ > 1) drawPager(barY - 6 - pagerH, pagerH);
@@ -637,6 +665,7 @@ void DaybookActivity::drawTaskDetail() {
     }
     y += 8;
   };
+  if (!t.from.empty()) put("Shared by #" + t.from);
   if (t.hasDue)
     put((cal::isOverdue(t, today_) ? "Overdue, due " : "Due ") + weekdayName(t.due) + " " + shortDate(t.due));
   if (t.repeat != cal::Repeat::None) {

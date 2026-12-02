@@ -288,6 +288,10 @@ std::string serialize(const std::vector<Event>& events) {
     putEscaped(out, ev.location);
     out += '\t';
     putEscaped(out, ev.note);
+    if (!ev.from.empty()) {  // a 13th column, only when there is something to say
+      out += '\t';
+      putEscaped(out, ev.from);
+    }
     out += '\n';
   }
   return out;
@@ -328,6 +332,7 @@ size_t parse(const std::string& text, std::vector<Event>& out) {
     ev.hasUntil = f[9] != "-" && parseDate(f[9], ev.until);
     ev.location = clip(unescape(f[10]), kMaxLocation);
     ev.note = clip(unescape(f[11]), kMaxNote);
+    if (f.size() > 12) ev.from = clip(unescape(f[12]), kMaxFrom);
     out.push_back(ev);
   }
   return out.size();
@@ -380,9 +385,13 @@ std::string serializeTasks(const std::vector<Task>& tasks) {
     out += '\t';
     putEscaped(out, t.note);
     const bool hasMin = t.done && t.doneMin >= 0 && t.doneMin < 1440;
-    if (t.repeat != Repeat::None) {  // columns: done minute (or -), repeat, every
+    if (t.repeat != Repeat::None || !t.from.empty()) {  // columns: done minute (or -), repeat, every [, from]
       out += '\t' + (hasMin ? std::to_string(t.doneMin) : std::string("-"));
       out += '\t' + std::to_string(static_cast<int>(t.repeat)) + '\t' + std::to_string(t.every);
+      if (!t.from.empty()) {
+        out += '\t';
+        putEscaped(out, t.from);
+      }
     } else if (hasMin) {
       out += '\t' + std::to_string(t.doneMin);
     }
@@ -420,6 +429,7 @@ size_t parseTasks(const std::string& text, std::vector<Task>& out) {
       t.repeat = rep >= 1 && rep <= 4 && t.hasDue ? static_cast<Repeat>(rep) : Repeat::None;
       t.every = static_cast<uint16_t>(std::clamp(std::atoi(f[9].c_str()), 1, 99));
     }
+    if (f.size() > 10) t.from = clip(unescape(f[10]), kMaxFrom);
     out.push_back(t);
   }
   return out.size();
@@ -722,6 +732,15 @@ Settings parseSettings(const std::string& text) {
   s.agendaSize = size == 0 ? 0 : (size == 1 ? 1 : 2);  // Large unless told otherwise
   s.tomorrow = settingNumber(text, "tomorrow", 1) != 0;
   s.agendaBottom = settingNumber(text, "bottom", 0) == 1;
+  const size_t at = text.find("nick=");
+  if (at != std::string::npos && (at == 0 || text[at - 1] == '\n')) {
+    const size_t end = text.find('\n', at);
+    std::string nick = text.substr(at + 5, end == std::string::npos ? std::string::npos : end - at - 5);
+    for (char& ch : nick) {
+      if (ch == '\t' || ch == '\r') ch = ' ';
+    }
+    s.nick = clip(nick, kMaxFrom);
+  }
   return s;
 }
 
@@ -732,7 +751,15 @@ std::string serializeSettings(const Settings& s) {
                 "d\ntomorrow=%d\nbottom=%d\n",
                 s.firstDay, s.weekNumbers ? 1 : 0, s.listHome ? 1 : 0, s.weekHome ? 1 : 0, s.agenda ? 1 : 0,
                 s.agendaSize, s.tomorrow ? 1 : 0, s.agendaBottom ? 1 : 0);
-  return buf;
+  std::string out = buf;
+  if (!s.nick.empty()) {
+    std::string nick = s.nick;
+    for (char& ch : nick) {
+      if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
+    }
+    out += "nick=" + nick + "\n";
+  }
+  return out;
 }
 
 // --- Sleep-screen agenda

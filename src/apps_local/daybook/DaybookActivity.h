@@ -55,6 +55,7 @@ class DaybookActivity final : public Activity {
     Pick,        // month and year picker
     TaskDetail,  // a task, read-only, with Edit and Done
     DatePick,    // a month of days to choose from, for a date field
+    Gate,        // the lock: a grid of numbers, push the right one
   };
   enum class Act : uint8_t {
     PrevMonth,
@@ -112,6 +113,9 @@ class DaybookActivity final : public Activity {
     ShareItem,
     ShareAll,
     ReceiveNearby,
+    GateTap,  // value: the number tapped
+    ToggleLock,
+    EditNick,
   };
   enum class DateTarget : uint8_t { Start, End, Until, Due };
   enum Field : uint8_t {
@@ -195,6 +199,13 @@ class DaybookActivity final : public Activity {
   int listEdit_ = -1;   // -1 = a new list
   size_t curList_ = 0;  // index into lists_: the list the To-Do screen shows
   std::string message_;
+  std::string nick_;  // this reader's name tag, sent with what it shares
+  int gateGrid_[25] = {};
+  bool lockAsk_ = false;                 // Lock was tapped once: a second tap turns it off
+  bool trashSeen_ = false;               // the Undo bar has been drawn on a screen
+  View trashView_ = View::Month;         // ...this one; leaving it clears Undo
+  size_t gotEvents_ = 0, gotTasks_ = 0;  // what the last import added
+  int gotEventAt_ = -1, gotTaskAt_ = -1;
 
   // Hand-off to the loop task
   std::vector<Hit> hits_;
@@ -235,10 +246,23 @@ class DaybookActivity final : public Activity {
   void clampList();
   void openDatePick(DateTarget target);
   void applyDate(bool clear, daybook::Day day);
-  int taskLines(size_t index, const std::string& small) const;  // 1, or 2 when the title needs two lines
+  // A title for a row: bold on one line when it fits; else smaller on up to two lines, cut with "..." past that.
+  struct TitleFit {
+    int font;
+    std::vector<std::string> lines;
+  };
+  TitleFit fitTitle(const std::string& title, int room, bool allowTwo) const;
+  int tagWidth(const std::string& from) const;  // the "#name" tag's width, 0 when there is none
+  void drawTag(int right, int y, const std::string& from, bool ink) const;
+  int taskRoom(const daybook::Task& t, const std::string& small, const std::string& corner, bool twoLine) const;
+  int taskLines(size_t index, const std::string& small, const std::string& corner = std::string(),
+                bool twoLine = false) const;  // 1, or 2 when the title needs two lines
   void exportIcs();
   void importIcs();
-  void importText(const std::string& text);
+  void importText(const std::string& text, bool fromOther = false);
+  void showGate();
+  void drawGate();
+  void askLock();
   void shareNearby(bool everything);
   void receiveNearby();
 
@@ -289,7 +313,7 @@ class DaybookActivity final : public Activity {
   // the right, or above the title when `twoLine`. Tapping the box ticks it;
   // tapping the rest opens the task.
   void taskRow(int y, int h, size_t index, bool inverted, bool twoLine, const std::string& small,
-               const std::string& corner = "", int lines = 1);
+               const std::string& corner = "");
   std::string shortDate(daybook::Day day) const;
   std::string doneLabel(const daybook::Task& task) const;  // "done 27 Nov 14:05"
   int nowMinute() const;

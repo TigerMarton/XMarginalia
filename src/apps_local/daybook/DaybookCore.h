@@ -37,6 +37,7 @@ Day clampDay(Day day);
 enum class Repeat : uint8_t { None, Daily, Weekly, Monthly, Yearly };
 
 constexpr size_t kMaxEvents = 400;
+constexpr size_t kMaxFrom = 7;  // the name tag of whoever shared an item
 constexpr size_t kMaxTitle = 60;
 constexpr size_t kMaxLocation = 60;
 constexpr size_t kMaxNote = 240;
@@ -55,7 +56,8 @@ struct Event {
   Repeat repeat = Repeat::None;
   uint16_t every = 1;  // every N days / weeks / months / years
   bool hasUntil = false;
-  Day until = 0;  // last day an occurrence may START on
+  Day until = 0;     // last day an occurrence may START on
+  std::string from;  // who it came from when shared by another reader (a short name tag), else empty
 };
 
 // One showing of an event: [start, end] in days. Repeats shift both.
@@ -132,6 +134,7 @@ struct Task {
   int doneMin = -1;              // minute of the day it was ticked, -1 when not known
   Repeat repeat = Repeat::None;  // needs a due day; ticking it leaves a fresh copy due next time
   uint16_t every = 1;
+  std::string from;  // as for Event
 };
 
 struct TaskList {
@@ -278,6 +281,7 @@ struct Settings {
   int agendaSize = 2;     // 0 Small, 1 Normal, 2 Large
   bool tomorrow = true;   // with tomorrow under today
   bool agendaBottom = false;
+  std::string nick;  // this reader's name tag, sent with what it shares (up to kMaxFrom)
 };
 Settings parseSettings(const std::string& text);
 std::string serializeSettings(const Settings& settings);

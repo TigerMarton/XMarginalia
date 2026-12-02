@@ -26,21 +26,34 @@ A calendar and task lists in one app, on the Apps shelf. Touch only.
   here yet (same name and day is skipped, so importing twice changes nothing). A task's CATEGORIES line picks the list
   when it matches a list name. Limits: times in a file with a trailing Z use the device's current UTC offset; only
   simple repeats (RRULE with FREQ, INTERVAL, UNTIL) are kept; single changes to one repeat are skipped.
-- **Send and receive.** *Send* on an event or task preview sends that one item; Settings > *Send everything to a
-  nearby device* sends the lot. On the other device (also running Daybook), Settings > *Receive from a nearby
-  device*. It uses the firmware's nearby file transfer (the same one as for books, device to device, no WiFi
+- **Send and receive.** *Receive from nearby* is the first row in Settings. *Send* on an event or task preview sends
+  that one item; Settings > *Send everything nearby* sends the lot. On the other device (also running Daybook),
+  Settings > *Receive from nearby*. It uses the firmware's nearby file transfer (the same one as for books, device to device, no WiFi
   network), so the receiver is asked to accept the file. What arrives is added like an import: anything already
   there is skipped. The calendar travels as `daybook-share.txt` in the card's top folder (the transfer only
-  carries some file types); Daybook deletes it after use.
+  carries some file types); Daybook deletes it after use. When exactly one event or task arrives it opens in
+  the usual preview (Back returns to Settings); more than one gives a count.
+- **Name tag.** Settings > *Your name tag* sets a short name (up to 7 characters). It is sent with what you share, and
+  what arrives carries it: a `#name` tag in the top right corner of the row and a "Shared by #name" line in the
+  detail. Something that arrives with no tag shows `#other`.
+- **Lock.** Settings > *Lock with a 2-digit number* scrambles events, tasks and lists on the card; opening the app then
+  shows a 5x5 grid of two-digit numbers (reshuffled every time) and the right number gets in; a wrong tap reshuffles.
+  Tap Lock twice to turn it off. The sleep-screen agenda keeps working. This is a curtain, not a safe: two digits are
+  a hundred possibilities and the number is found by trying them all (that is how the agenda opens the files without
+  asking), so it only stops a casual look at the card. The web page asks for the number first, then reads and writes the locked files; the .ics
+  export is written in plain text.
+- **Long names.** A title too long for its row is set smaller and wrapped onto a second line, then cut with "...";
+  the same goes for any text box.
 - **Find.** Words typed anywhere in an event's name, place or note, or in a task. Case and accents do not matter.
-- **Undo.** After a delete, a bar at the bottom brings the event, task or list back until something else is saved.
+- **Undo.** After a delete, a bar at the bottom brings the event, task or list back. It goes away at the next
+  screen change, or when something else is saved.
 
 Limits: 400 events, 500 tasks, 14 lists; dates 1970 to 2200 (the picker will not go past them).
 
 ## Where the data lives
 
 `/.crosspoint/daybook/` on the card: `events.txt`, `tasks.txt`, `lists.txt`, `settings.txt`. Plain text, one record
-per line, tab separated, first line `V1`. A ticked task has its tick time as an extra last column, a repeating one two more (repeat, every); files from before
+per line, tab separated, first line `V1`. A shared item has its sender's tag as one more last column (event: 13th, task: 11th). With the lock on, events, tasks and lists are hex text starting `DBX1`, and `lock.txt` holds a check text. A ticked task has its tick time as an extra last column, a repeating one two more (repeat, every); files from before
 those columns still load. Every write goes to a `.tmp` file that is then renamed over the real one, so a
 power cut leaves the old file, never half of a new one. Bad lines are skipped, never fatal.
 
@@ -65,6 +78,9 @@ Settings > *Web page for phone or PC (plugin)* writes a CrossPoint web UI plugin
 `/.plugins` is updated in place). Turn on Settings > Connectivity > Plugins, open File Transfer, and Daybook is on the
 Plugins page. It reads and writes the same four files, so the page and the device agree. The script is one string in
 `DaybookPlugin.cpp`, about 32 KB of flash.
+Every event and task row has a delete button (also in the edit dialog). Delete asks nothing: a bar with Undo stays for
+eight seconds and puts the item back where it was. With the lock on, the page asks for the 2-digit number first.
+Items shared from another device show `#name` in the row.
 
 ## Tested
 

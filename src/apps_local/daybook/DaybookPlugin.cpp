@@ -13,7 +13,7 @@ namespace {
 
 constexpr const char* kTag = "DBP";
 constexpr const char* kName = "daybook";
-constexpr const char* kVersion = "1.1.1";  // bump when the script changes: Settings then offers "Update"
+constexpr const char* kVersion = "1.2.0";  // bump when the script changes: Settings then offers "Update"
 
 const char kReadme[] =
     "Daybook\n"
@@ -102,11 +102,12 @@ CrossPoint.registerPlugin(async (container, api) => {
       e.every = clamp(int(f[9]), 1, 999);
       e.until = f[10] !== '-' ? parseDay(f[10]) : null;
       e.place = cut(unesc(f[11]), LIM.place); e.note = cut(unesc(f[12]), LIM.note);
+      e.from = f[13] ? cut(unesc(f[13]), 7) : '';  // who shared it, kept as the device wrote it
       out.push(e);
     }
     return out;
   };
-  const putEvents = (v) => 'V1\n' + v.map((e) => ['E', e.id, esc(e.title), iso(e.start), iso(e.end), e.allDay ? 1 : 0, e.startMin, e.endMin, e.repeat, e.every, e.until != null ? iso(e.until) : '-', esc(e.place), esc(e.note)].join('\t') + '\n').join('');
+  const putEvents = (v) => 'V1\n' + v.map((e) => ['E', e.id, esc(e.title), iso(e.start), iso(e.end), e.allDay ? 1 : 0, e.startMin, e.endMin, e.repeat, e.every, e.until != null ? iso(e.until) : '-', esc(e.place), esc(e.note)].concat(e.from ? [esc(e.from)] : []).join('\t') + '\n').join('');
   const parseTasks = (text) => {
     if (enc.encode(text).length > LIM.taskFile) throw new Error('tasks file is too big');
     const out = [];
@@ -124,11 +125,12 @@ CrossPoint.registerPlugin(async (container, api) => {
       t.doneMin = t.done && /^\d{1,4}$/.test(f[8] || '') && +f[8] < 1440 ? +f[8] : null;
       t.rep = t.due != null && +f[9] >= 1 && +f[9] <= 4 ? +f[9] : 0;  // repeat kept as the app wrote it
       t.every = t.rep ? Math.min(99, Math.max(1, +f[10] || 1)) : 1;
+      t.from = f[11] ? cut(unesc(f[11]), 7) : '';
       out.push(t);
     }
     return out;
   };
-  const putTasks = (v) => 'V1\n' + v.map((t) => ['T', t.id, t.list, esc(t.title), iso(t.created), t.due != null ? iso(t.due) : '-', t.done ? iso(t.doneOn) : '-', esc(t.note)].concat(t.rep ? [t.done && t.doneMin != null ? t.doneMin : '-', t.rep, t.every] : (t.done && t.doneMin != null ? [t.doneMin] : [])).join('\t') + '\n').join('');
+  const putTasks = (v) => 'V1\n' + v.map((t) => ['T', t.id, t.list, esc(t.title), iso(t.created), t.due != null ? iso(t.due) : '-', t.done ? iso(t.doneOn) : '-', esc(t.note)].concat(t.rep || t.from ? [t.done && t.doneMin != null ? t.doneMin : '-', t.rep || 0, t.every || 1].concat(t.from ? [esc(t.from)] : []) : (t.done && t.doneMin != null ? [t.doneMin] : [])).join('\t') + '\n').join('');
   const parseLists = (text) => {
     const out = [];
     for (const line of text.split('\n')) {
@@ -150,13 +152,43 @@ CrossPoint.registerPlugin(async (container, api) => {
 
   // ---- the card: read, write ----
   // A missing file is empty; any other failure stops the operation, so a bad read can never be written back over good data.
-  const rd = async (path) => {
+  // The light lock (same scheme as DaybookLock.cpp): a 2-digit number scrambles the data files. A curtain, not a safe.
+  const LOCKFILE = DIR + 'lock.txt';
+  let LOCKED = false, KEY = -1;
+  const nextRnd = (st) => { st.v = (st.v ^ (st.v << 13)) >>> 0; st.v = (st.v ^ (st.v >>> 17)) >>> 0; st.v = (st.v ^ (st.v << 5)) >>> 0; return st.v; };
+  const seedFor = (key, nonce) => { const s = (Math.imul(key + 1, 0x9E3779B1) ^ nonce ^ 0x9E3779B9) >>> 0; return s === 0 ? 0x1234567 : s; };
+  const chk = (bytes) => { let x = 2166136261; for (const b of bytes) { x = (x ^ b) >>> 0; x = Math.imul(x, 16777619) >>> 0; } return ((x >>> 16) ^ x) & 0xffff; };
+  const hex = (n, w) => n.toString(16).padStart(w, '0');
+  const lockSeal = (plain, key, nonce) => {
+    const bytes = enc.encode(plain), st = { v: seedFor(key, nonce) };
+    let o = 'DBX1 ' + hex(nonce >>> 0, 8) + ' ' + hex(chk(bytes), 4) + '\n';
+    for (const b of bytes) o += hex((b ^ (nextRnd(st) >>> 16)) & 255, 2);
+    return o;
+  };
+  const lockOpen = (sealed, key) => {
+    const m = /^DBX1 ([0-9a-f]{8}) ([0-9a-f]{4})\n([0-9a-f]*)\s*$/.exec(sealed);
+    if (!m || m[3].length % 2) return null;
+    const st = { v: seedFor(key, parseInt(m[1], 16)) }, out = new Uint8Array(m[3].length / 2);
+    for (let i = 0; i < out.length; i++) out[i] = (parseInt(m[3].substr(i * 2, 2), 16) ^ (nextRnd(st) >>> 16)) & 255;
+    return chk(out) === parseInt(m[2], 16) ? new TextDecoder().decode(out) : null;
+  };
+  const findKey = (verifier) => { for (let k = 0; k < 100; k++) if (lockOpen(verifier, k) === 'daybook-lock-ok') return k; return -1; };
+  const rdRaw = async (path) => {
     const r = await fetch('/download?path=' + encodeURIComponent(path), { cache: 'no-store' });
     if (r.status === 404) return '';
     if (!r.ok) throw new Error('cannot read ' + path.split('/').pop() + ' (' + r.status + ')');
     return r.text();
   };
-  const wr = async (path, text) => {
+  const rd = async (path) => {
+    const txt = await rdRaw(path);
+    if (!txt.startsWith('DBX1')) return txt;
+    if (KEY < 0) throw new Error('the calendar is locked: reload this page and enter the number');
+    const plain = lockOpen(txt, KEY);
+    if (plain == null) throw new Error('cannot open ' + path.split('/').pop() + ' with that number');
+    return plain;
+  };
+  const wr = async (path, text0) => {
+    const text = LOCKED && KEY >= 0 && path !== FILES.s ? lockSeal(text0, KEY, (Math.random() * 4294967296) >>> 0) : text0;
     const bytes = enc.encode(text);
     let bin = '';
     for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
@@ -216,7 +248,7 @@ CrossPoint.registerPlugin(async (container, api) => {
       e.repeat = clamp(v.repeat | 0, 0, 4); e.every = clamp(v.every | 0 || 1, 1, 999);
       e.until = e.repeat && v.until != null && v.until >= e.start ? v.until : null;
       const at = v.id ? d.events.findIndex((x) => x.id === v.id) : -1;
-      if (at >= 0) { e.id = v.id; d.events[at] = e; } else {
+      if (at >= 0) { e.id = v.id; e.from = d.events[at].from || ''; d.events[at] = e; } else {
         if (d.events.length >= LIM.events) throw new Error('The event list is full');
         e.id = nextId(d.events); d.events.push(e);
       }
@@ -225,7 +257,16 @@ CrossPoint.registerPlugin(async (container, api) => {
     eventDelete: (id) => op(async () => {
       const ev = parseEvents(await rd(FILES.e)), at = ev.findIndex((x) => x.id === id);
       if (at < 0) throw new Error('That event is already gone');
-      ev.splice(at, 1);
+      const gone = ev.splice(at, 1)[0];
+      await wr(FILES.e, putEvents(ev));
+      return { ev: gone, at };
+    }),
+    eventRestore: (r) => op(async () => {
+      const ev = parseEvents(await rd(FILES.e));
+      if (ev.length >= LIM.events) throw new Error('The event list is full');
+      const back = { ...r.ev };
+      if (ev.some((x) => x.id === back.id)) back.id = nextId(ev);
+      ev.splice(Math.min(r.at, ev.length), 0, back);
       await wr(FILES.e, putEvents(ev));
     }),
     taskSave: (v) => op(async () => {
@@ -234,7 +275,7 @@ CrossPoint.registerPlugin(async (container, api) => {
       const t = { title: cap(clip(v.title, LIM.title).trim()), note: clip(v.note, LIM.note), list: d.lists.some((l) => l.id === v.list) ? v.list : MAIN, due: v.due != null ? v.due : null };
       if (!t.title) throw new Error('Give it a title');
       const at = v.id ? d.tasks.findIndex((x) => x.id === v.id) : -1;
-      if (at >= 0) { const o = d.tasks[at]; Object.assign(t, { id: o.id, created: o.created, done: o.done, doneOn: o.doneOn, doneMin: o.doneMin, rep: t.due != null ? o.rep : 0, every: o.every }); d.tasks[at] = t; } else {
+      if (at >= 0) { const o = d.tasks[at]; Object.assign(t, { id: o.id, created: o.created, done: o.done, doneOn: o.doneOn, doneMin: o.doneMin, rep: t.due != null ? o.rep : 0, every: o.every, from: o.from || '' }); d.tasks[at] = t; } else {
         if (d.tasks.length >= LIM.tasks) throw new Error('The task list is full');
         Object.assign(t, { id: nextId(d.tasks), created: today, done: false, doneOn: null, doneMin: null, rep: 0, every: 1 }); d.tasks.push(t);
       }
@@ -249,7 +290,17 @@ CrossPoint.registerPlugin(async (container, api) => {
     taskDelete: (id) => op(async () => {
       const ts = parseTasks(await rd(FILES.t)), at = ts.findIndex((x) => x.id === id);
       if (at < 0) throw new Error('That task is already gone');
-      ts.splice(at, 1);
+      const gone = ts.splice(at, 1)[0];
+      await wr(FILES.t, putTasks(ts));
+      return { t: gone, at };
+    }),
+    taskRestore: (r) => op(async () => {
+      const ts = parseTasks(await rd(FILES.t)), ls = parseLists(await rd(FILES.l));
+      if (ts.length >= LIM.tasks) throw new Error('The task list is full');
+      const back = { ...r.t };
+      if (ts.some((x) => x.id === back.id)) back.id = nextId(ts);
+      if (!ls.some((l) => l.id === back.list)) back.list = MAIN;
+      ts.splice(Math.min(r.at, ts.length), 0, back);
       await wr(FILES.t, putTasks(ts));
     }),
     listAdd: (name) => op(async () => {
@@ -276,13 +327,26 @@ CrossPoint.registerPlugin(async (container, api) => {
       const d = { tasks: parseTasks(await rd(FILES.t)), lists: parseLists(await rd(FILES.l)) };
       repair(d);
       if (id === MAIN || !d.lists.some((x) => x.id === id)) throw new Error('That list cannot be deleted');
+      const list = d.lists.find((l) => l.id === id), at = d.lists.indexOf(list), tasks = d.tasks.filter((t) => t.list === id);
       d.tasks = d.tasks.filter((t) => t.list !== id);
       d.lists = d.lists.filter((l) => l.id !== id);
       await wr(FILES.t, putTasks(d.tasks));
       await wr(FILES.l, putLists(d.lists));
+      return { list, at, tasks };
+    }),
+    listRestore: (r) => op(async () => {
+      const d = { tasks: parseTasks(await rd(FILES.t)), lists: parseLists(await rd(FILES.l)) };
+      repair(d);
+      if (d.lists.length >= LIM.lists) throw new Error('That is the most lists there can be');
+      const list = { ...r.list };
+      if (d.lists.some((l) => l.id === list.id)) list.id = nextId(d.lists);
+      d.lists.splice(Math.min(r.at, d.lists.length), 0, list);
+      for (const t of r.tasks) if (d.tasks.length < LIM.tasks) d.tasks.push({ ...t, id: d.tasks.some((x) => x.id === t.id) ? nextId(d.tasks) : t.id, list: list.id });
+      await wr(FILES.t, putTasks(d.tasks));
+      await wr(FILES.l, putLists(d.lists));
     }),
   };
-  if (window.__dbkTest) window.__dbkTest = { parseEvents, putEvents, parseTasks, putTasks, parseLists, putLists, occIn, ops, load, iso, parseDay, dnum, clip, cap };
+  if (window.__dbkTest) window.__dbkTest = { parseEvents, putEvents, parseTasks, putTasks, parseLists, putLists, occIn, ops, load, lockSeal, lockOpen, findKey, iso, parseDay, dnum, clip, cap };
 
   // ---- the page ----
   const h = (tag, props, ...kids) => {
@@ -318,6 +382,7 @@ CrossPoint.registerPlugin(async (container, api) => {
 .dbk .day-h{font-weight:700;font-size:16px}.dbk .sub{color:GrayText;font-size:13px}
 .dbk .row{display:flex;align-items:center;gap:10px;padding:8px 6px;border-bottom:1px solid var(--soft);cursor:pointer;border-radius:6px}.dbk .row:hover{background:var(--soft)}.dbk .row:last-child{border:0}
 .dbk .row .tt{font-weight:600}.dbk .row.done .tt{text-decoration:line-through;color:GrayText;font-weight:400}.dbk .row.over .tt,.dbk .row.over .sub{color:var(--bad)}
+.dbk .row .x{flex:none;padding:2px 9px;opacity:.55}.dbk .row:hover .x{opacity:1}.dbk .toast button{margin-left:8px}
 .dbk .row input[type=checkbox]{width:20px;height:20px;accent-color:var(--ac);flex:none}
 .dbk .tag{font-size:12px;font-weight:700;color:var(--ac);flex:none;min-width:46px}
 .dbk .gh{font-weight:700;margin:14px 0 2px;padding-bottom:3px;border-bottom:2px solid var(--ac)}.dbk .gh.ov{color:var(--bad);border-color:var(--bad)}.dbk .gm{font-size:19px;font-weight:700;margin:18px 0 0}
@@ -341,6 +406,18 @@ CrossPoint.registerPlugin(async (container, api) => {
     root.append(t);
     setTimeout(() => t.remove(), bad ? 4500 : 1600);
   };
+  // After a delete: a bar with Undo for a few seconds, instead of asking first.
+  let undoBar = null;
+  const undoToast = (msg, undo) => {
+    if (undoBar) undoBar.remove();
+    const t = undoBar = h('div', { class: 'toast' }, msg + ' ', h('button', { class: 'pri', onclick: () => { t.remove(); undoBar = null; undo(); } }, 'Undo'));
+    root.append(t);
+    setTimeout(() => { if (undoBar === t) undoBar = null; t.remove(); }, 8000);
+  };
+  const delThen = async (p, label, restore) => { const r = await run(p); if (r) undoToast('Deleted ' + label, () => run(restore(r), 'Restored')); };
+  const delEvent = (ev) => delThen(ops.eventDelete(ev.id), '\u201c' + clip(ev.title, 24) + '\u201d', ops.eventRestore);
+  const delTask = (t) => delThen(ops.taskDelete(t.id), '\u201c' + clip(t.title, 24) + '\u201d', ops.taskRestore);
+  const xBtn = (fn) => h('button', { class: 'bad x', title: 'Delete', onclick: (e) => { e.stopPropagation(); fn(); } }, '\u2715');
   const reload = async () => { S.d = await load(); draw(); };
   const run = async (p, ok) => {
     root.classList.add('busy');
@@ -355,10 +432,12 @@ CrossPoint.registerPlugin(async (container, api) => {
 
   const taskRow = (t, withList) => h('div', { class: 'row' + (t.done ? ' done' : isOver(t) ? ' over' : ''), onclick: () => taskDialog(t) },
     h('input', { type: 'checkbox', checked: t.done, onclick: (e) => e.stopPropagation(), onchange: () => { run(ops.taskToggle(t.id)); } }),
-    h('div', { class: 'grow' }, h('div', { class: 'tt' }, t.title), h('div', { class: 'sub' }, taskSub(t, withList))));
+    h('div', { class: 'grow' }, h('div', { class: 'tt' }, t.title), h('div', { class: 'sub' }, taskSub(t, withList) + (t.from ? ' \u00b7 #' + t.from : ''))),
+    xBtn(() => delTask(t)));
   const evRow = (o) => h('div', { class: 'row', onclick: () => eventDialog(o.ev) },
     h('div', { class: 'tag' }, o.ev.allDay ? 'all day' : hm(o.ev.startMin)),
-    h('div', { class: 'grow' }, h('div', { class: 'tt' }, o.ev.title), h('div', { class: 'sub' }, evSub(o))));
+    h('div', { class: 'grow' }, h('div', { class: 'tt' }, o.ev.title), h('div', { class: 'sub' }, evSub(o) + (o.ev.from ? ' \u00b7 #' + o.ev.from : ''))),
+    xBtn(() => delEvent(o.ev)));
 
   const drawMonth = () => {
     const d = S.d, first = dnum(S.y, S.m, 1), lead = (wd(first) - d.first + 7) % 7, start = first - lead;
@@ -425,7 +504,7 @@ CrossPoint.registerPlugin(async (container, api) => {
       h('div', { class: 'card' },
         h('div', { class: 'bar' }, h('div', { class: 'grow day-h' }, listName(S.cur)),
           h('button', { onclick: () => { const n = prompt('Rename list', listName(S.cur)); if (n) run(ops.listRename(S.cur, n)); } }, 'Rename'),
-          S.cur !== MAIN && h('button', { class: 'bad', onclick: () => { if (confirm('Delete this list and its tasks?')) { const id = S.cur; S.cur = MAIN; run(ops.listDelete(id)); } } }, 'Delete')),
+          S.cur !== MAIN && h('button', { class: 'bad', onclick: () => { const id = S.cur, nm = listName(id); S.cur = MAIN; delThen(ops.listDelete(id), 'list \u201c' + clip(nm, 20) + '\u201d', ops.listRestore); } }, 'Delete')),
         tasks.length > 0 && h('div', { class: 'sub' }, done + ' of ' + tasks.length + ' done'),
         tasks.length > 0 && h('div', { class: 'prog' }, h('i', { style: 'width:' + Math.round((100 * done) / tasks.length) + '%' })),
         h('div', { class: 'quick' }, quick, h('button', { class: 'pri', onclick: more }, 'More\u2026')),
@@ -475,7 +554,7 @@ CrossPoint.registerPlugin(async (container, api) => {
       d.close(); run(ops.eventSave(v), 'Saved');
     } }, 'Save');
     const d = dlg(ev ? 'Edit event' : 'New event', body, [save, h('button', { onclick: () => d.close() }, 'Cancel'), h('span', { class: 'grow' }),
-      ev && h('button', { class: 'bad', onclick: () => { if (confirm('Delete this event?')) { d.close(); run(ops.eventDelete(ev.id), 'Deleted'); } } }, 'Delete')]);
+      ev && h('button', { class: 'bad', onclick: () => { d.close(); delEvent(ev); } }, 'Delete')]);
     title.focus();
   };
   const taskDialog = (t, day, pre) => {
@@ -489,11 +568,25 @@ CrossPoint.registerPlugin(async (container, api) => {
       d.close(); run(ops.taskSave({ id: t ? t.id : 0, title: title.value, list: +list.value, note: note.value, due: parseDay(due.inp.value) }), 'Saved');
     } }, 'Save');
     const d = dlg(t ? 'Edit task' : 'New task', body, [save, h('button', { onclick: () => d.close() }, 'Cancel'), h('span', { class: 'grow' }),
-      t && h('button', { class: 'bad', onclick: () => { if (confirm('Delete this task?')) { d.close(); run(ops.taskDelete(t.id), 'Deleted'); } } }, 'Delete')]);
+      t && h('button', { class: 'bad', onclick: () => { d.close(); delTask(t); } }, 'Delete')]);
     title.focus();
   };
 
-  try { S.d = await load(); draw(); } catch (e) { app.append(h('div', { class: 'card' }, 'Could not read the Daybook files from the card: ' + (e.message || e))); }
+  const askKey = (verifier) => new Promise((done) => {
+    const inp = h('input', { type: 'text', inputmode: 'numeric', maxlength: 2, placeholder: '00', style: 'width:5em;font-size:22px;text-align:center' });
+    const msg = h('div', { class: 'sub' }, '');
+    const go = () => {
+      if (/^\d\d$/.test(inp.value) && findKey(verifier) === +inp.value) { KEY = +inp.value; box.remove(); done(); } else { msg.textContent = 'Wrong number'; inp.value = ''; }
+    };
+    inp.onkeydown = (e) => { if (e.key === 'Enter') go(); };
+    const box = h('div', { class: 'card' }, h('h3', {}, 'Locked'), h('div', { class: 'sub' }, 'Enter the 2-digit lock number set on the device.'), inp, ' ', h('button', { class: 'pri', onclick: go }, 'Open'), msg);
+    app.append(box); inp.focus();
+  });
+  try {
+    const lk = await rdRaw(LOCKFILE).catch(() => '');
+    if (lk.startsWith('DBX1')) { LOCKED = true; await askKey(lk); }
+    S.d = await load(); draw();
+  } catch (e) { app.append(h('div', { class: 'card' }, 'Could not read the Daybook files from the card: ' + (e.message || e))); }
 });
 )JS";
 
